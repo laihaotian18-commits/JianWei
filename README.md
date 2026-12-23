@@ -39,3 +39,17 @@ zsh build.sh watch --burst
 ```
 
 开发、代码审核与验收均由 **lai** 负责。
+
+## 参考项目与许可
+
+新功能和已有功能的修改均先核对成熟项目的行为、版本和许可。以下是设计对照，不是打包依赖；本次没有引入上游源码或素材。第三方权利不受见微的个人非商业许可替代。后续引入代码须另行核实授权并履行版权、许可及通知义务。
+
+| 上游快照 | 许可 | 对照范围与差异 |
+|---|---|---|
+| [UsageBar](https://github.com/kubilayege/UsageBar/blob/8dded0317/README.md#work-log) | 该快照未核实明确授权 | 仅参考公开产品说明中的并行去重和父子归属，不复制代码、界面或文案。见微优先取任务边界。 |
+| [AgentsView](https://github.com/kenn-io/agentsview/blob/2bdc8c459/internal/parser/codex.go#L119) | MIT | 分叉前缀可能重放父历史；见微还核验分页序号、原始字节边界和累计基线。 |
+| [Agent Speed](https://github.com/zoefix/agent-speed/blob/7c3a6373a/macos/Sources/AgentSpeedCore/Parsing/CodexParser.swift#L153) | MIT | 累计差分、零增量与回退检查；额度更新与新增用量分开。 |
+| [Token Monitor](https://github.com/Javis603/token-monitor/blob/0e494c3c2/src/shared/providers/codex/sessionActivity.js#L114) | MIT | 文件发现缓存及失效；见微另有按偏移追加读取与主动补查。 |
+| [CodexScope 入库](https://github.com/poer2023/CodexScope/blob/dea9cdcfd97573038feca75899259ce6a67265e8/src-tauri/src/store.rs#L355) · [统计](https://github.com/poer2023/CodexScope/blob/dea9cdcfd97573038feca75899259ce6a67265e8/src-tauri/src/parser.rs#L216) | MIT | 对照轮次上下文、文件偏移、事件去重、按日及思考强度汇总。 |
+
+消耗详情对照说明：CodexScope 维护文件级模型和强度状态，用单次用量取数、以会话和累计总量构造事件标识。见微按轮次标识关联上下文，不把文件中最近一次强度直接套到其他轮次。按既有累计差分和分叉证明确认新增，单次用量与差分相符才按请求计价。按模型或强度汇总同一批事件，未知单列，缓存和推理均为子集。分组活跃时间可重叠，不能相加。仅统计已索引范围，不代表完整归档。
