@@ -126,13 +126,28 @@ final class Store: ObservableObject {
             index = try Index(dir.appendingPathComponent("metadata-v2.4.sqlite").path)
           }
           let index = self.index!
+          index.checkpointInterval = 30
+          #if OFFLINE_MEASURE
+          let begin = selfSample().0
+          #endif
           let diff = try index.poll(source)
+          let wrote = index.bytes > 0
+          #if OFFLINE_MEASURE
+          let afterPoll = selfSample().0
+          defer {
+            print("poll", wrote ? "append" : "quiet", "compute", diff != nil || force,
+              "bytes", index.bytes, "saves", index.saveCount, "poll_ms", (afterPoll-begin)*1000,
+              "compute_ms", (selfSample().0-afterPoll)*1000)
+          }
+          #endif
           if diff == nil && !force {
-            DispatchQueue.main.async { self.finish() }
+            DispatchQueue.main.async {
+              if wrote { self.lastWrite = ProcessInfo.processInfo.systemUptime }
+              self.finish()
+            }
             return
           }
           let files = diff ?? index.files.keys.sorted().compactMap { index.files[$0] }
-          let wrote = index.bytes > 0
           #if WATCHCHECK
             scanned += index.bytes
           #endif

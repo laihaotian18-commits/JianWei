@@ -698,6 +698,33 @@ func tests() throws {
     "{\"type\":\"session_meta\",\"payload\":{\"id\":\"test\",\"cwd\":\"PRIVATE_CANARY\"}}\n".utf8)
   let first = try line(100, 100)
   let second = try line(145, 45)
+  do {
+    let root = try scratch()
+    defer { try? fm.removeItem(at: root) }
+    for sub in ["sessions", "archived_sessions"] {
+      try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: false)
+    }
+    let source = root.appendingPathComponent("sessions/test.jsonl")
+    let cache = root.appendingPathComponent("cache").path
+    try (meta + first).write(to: source)
+    let live = try Index(cache)
+    live.checkpointInterval = 30
+    _ = try live.scan(root)
+    let writer = try FileHandle(forWritingTo: source)
+    defer { try? writer.close() }
+    try writer.seekToEnd()
+    try writer.write(contentsOf: second)
+    let update = try live.poll(root)
+    try check(compute(update ?? [], now).all.tokens == 145 && live.saveCount == 0, "deferred checkpoint updates live totals")
+    try check(try live.poll(root) == nil && live.bytes == 0 && live.saveCount == 0, "idle poll skips cache and computation")
+    let replay = try Index(cache)
+    let restored = try replay.scan(root)
+    try check(try restored == Index().scan(root) && replay.bytes == second.count, "restart replays only uncheckpointed suffix")
+    live.checkpointInterval = 0
+    try writer.write(contentsOf: line(190, 45))
+    let latest = try live.poll(root)
+    try check(try live.saveCount == 1 && latest == Index(cache).scan(root) && compute(latest ?? [], now).all.tokens == 190, "checkpoint persists cursor with events")
+  }
   try (meta + first + second.dropLast()).write(to: file)
   let idx = try Index(db)
   func read(_ index: Index) throws -> Report { compute(try index.scan(tmp), now) }

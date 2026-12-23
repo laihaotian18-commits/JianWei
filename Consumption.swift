@@ -3,7 +3,7 @@ import Foundation
 struct Breakdown {
   var stats = Stats(), turns = Set<String>(), reasoning = 0, incomplete = false
   mutating func add(_ id: String, _ event: Event, _ usage: Usage, _ day: Double, _ now: Double) {
-    stats.add(usage, event, day, now, cost(usage,event.model,event.t))
+    stats.add(usage, event, day, now, costUnits(usage,event.model,event.t))
     if !event.turn.isEmpty { turns.insert(id + "|" + event.turn) }
     if event.last == usage, let n = event.reasoning, n <= usage.o { reasoning += n }
     else { incomplete = true }

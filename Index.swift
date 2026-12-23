@@ -499,7 +499,12 @@ final class Index {
   }
   // Only the index queue accesses this in-memory inventory. Never persist paths.
   var inventories = 0
+  // Only the live worker opts in. Durable snapshots always pair events and cursor.
+  var checkpointInterval = 0.0
+  private var savedAt = [String: Double]()
+  private(set) var saveCount = 0
   func poll(_ root: URL) throws -> [Log]? {
+    saveCount = 0
     bytes = 0
     guard !dirs.isEmpty, errors == 0, !failedProofs.values.contains(where: { $0 <= ProcessInfo.processInfo.systemUptime }),
       watched.allSatisfy({ version($0.key) == $0.value }),
@@ -576,6 +581,8 @@ final class Index {
         }
       }
     }
+    var checkpoints = savedAt
+    let clock = ProcessInfo.processInfo.systemUptime
     try sql("BEGIN IMMEDIATE")
     defer { if sqlite3_get_autocommit(db) == 0 { try? sql("ROLLBACK") } }
     for (url, arch) in work {
@@ -606,6 +613,7 @@ final class Index {
             if hash != l.edge { l = Log() }
           }
           try f.seek(toOffset: UInt64(l.offset))
+          let continued = l.offset > 0 && size > l.size
           var pos = l.offset
           var line = Data()
           var large = false
@@ -655,8 +663,12 @@ final class Index {
           l.edge = try digest(f, l.offset)
           l.size = size
           l.stamp = stamp
-          try save(k, l)
-          if l.size > 8_000_000 { sqlite3_db_release_memory(db) }
+          if only == nil || !continued || clock - (savedAt[k] ?? -.infinity) >= checkpointInterval {
+            try save(k, l)
+            saveCount += 1
+            checkpoints[k] = clock
+            if l.size > 8_000_000 { sqlite3_db_release_memory(db) }
+          }
           next[k] = l
         }
       } catch Failure.storage { throw Failure.storage } catch { errors += 1 }
@@ -671,6 +683,7 @@ final class Index {
       }
     }
     try sql("COMMIT")
+    savedAt = only == nil ? checkpoints.filter { next[$0.key] != nil } : checkpoints
     dirs = newDirs
     paths = newPaths
     files = next
