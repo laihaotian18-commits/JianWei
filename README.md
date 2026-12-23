@@ -53,3 +53,11 @@ zsh build.sh watch --burst
 | [CodexScope 入库](https://github.com/poer2023/CodexScope/blob/dea9cdcfd97573038feca75899259ce6a67265e8/src-tauri/src/store.rs#L355) · [统计](https://github.com/poer2023/CodexScope/blob/dea9cdcfd97573038feca75899259ce6a67265e8/src-tauri/src/parser.rs#L216) | MIT | 对照轮次上下文、文件偏移、事件去重、按日及思考强度汇总。 |
 
 消耗详情对照说明：CodexScope 维护文件级模型和强度状态，用单次用量取数、以会话和累计总量构造事件标识。见微按轮次标识关联上下文，不把文件中最近一次强度直接套到其他轮次。按既有累计差分和分叉证明确认新增，单次用量与差分相符才按请求计价。按模型或强度汇总同一批事件，未知单列，缓存和推理均为子集。分组活跃时间可重叠，不能相加。仅统计已索引范围，不代表完整归档。
+
+## RTK 可行性核验（未集成）
+
+仅评估 [rtk-ai/rtk](https://github.com/rtk-ai/rtk/tree/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa) 现有工具。纯开源版 CLI 和命令过滤器为 Apache-2.0；默认版另含 BUSL-1.1 引擎，代理亦为 BUSL-1.1。见微不捆绑、不安装、不启用钩子或代理，也不修改 Codex 配置。
+
+- [RTK 的 Codex CLI 说明](https://github.com/rtk-ai/rtk/blob/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa/hooks/codex/README.md)明确支持执行前重写命令。[Codex 官方说明](https://developers.openai.com/codex/hooks/)提供桌面钩子审核入口，但不能由此推定每个桌面版本和执行环境均能运行 RTK。未测试实际接入。
+- [统计导出结构](https://github.com/rtk-ai/rtk/blob/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa/src/analytics/gain.rs#L1703)：`rtk gain --format json` 取 `summary`，`--all` 另含日、周、月，不能跨粒度累加。只考虑命令数与输入、输出、节省的汇总估值；无数据、格式不符或范围不明不显示为零。全局统计不能直接归属 Codex 或某一轮次。
+- 命令输出按字节数约除以四估算，并非服务端用量；不能抵扣实测 Token、额度或 API 等价费用，更不能作为账单。命令历史、工作路径及原始输出可能敏感，不读取历史、不上传原文。过滤会缩短差异上下文、折叠测试日志或截断匹配行，核账与验收须看未过滤输出。
