@@ -59,7 +59,7 @@ struct Sample: Codable, Hashable {
 }
 struct Event: Codable, Hashable {
   var t: Double, kind: String, turn: String, model: String = "", eid: String = "",
-    total: Usage? = nil, last: Usage? = nil, samples: [Sample] = []
+    total: Usage? = nil, last: Usage? = nil, samples: [Sample] = [], ordinal: Int? = nil
 }
 struct Issue: Codable, Equatable {
   let reason: String
@@ -132,7 +132,12 @@ private func responseOnly(_ data: Data) -> Bool {
   let s = String(decoding: head, as: UTF8.self)
   return responseHeader.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
 }
+struct Page: Codable, Equatable {
+  let first: Int, fork: String, cutoff: Int?, source: String, end: Int?, bytes: Int?
+  var ends = [Int]()
+}
 struct Log: Codable, Equatable {
+  var page: Page?, pageInvalid = false
   fileprivate mutating func oversized(_ env: Envelope, expected: String) {
     let data = Data(env.bytes)
     guard !env.failed, !env.quoted, env.arrays == 0,
@@ -181,6 +186,18 @@ struct Log: Codable, Equatable {
     }
     let p = dict(j["payload"])
     let type = key(j["type"])
+    let ordinal = num(j["ordinal"])
+    if type == "session_meta", ordinal != nil || p["history_base"] != nil {
+      let h = dict(p["history_base"])
+      if offset != 0 || page != nil || ordinal == nil { pageInvalid = true }
+      page = Page(first: ordinal ?? 0, fork: key(p["forked_from_id"]),
+        cutoff: num(p["forked_from_ordinal_exclusive"]), source: key(h["thread_id"]),
+        end: num(h["end_ordinal_exclusive"]), bytes: num(h["end_byte_offset"]))
+    }
+    if let first = page?.first, let count = page?.ends.count {
+      if ordinal != first + count { pageInvalid = true }
+      page?.ends.append(offset + data.count + 1)
+    }
     if type == "session_meta" {
       let sid = key(p["id"])
       guard !sid.isEmpty else {
@@ -252,6 +269,7 @@ struct Log: Codable, Equatable {
             reset: Double(reset), used: u))
       }
     }
+    e.ordinal = ordinal
     events.append(e)
     if k == "task_complete" || k == "turn_aborted" {
       turn = ""
@@ -487,6 +505,11 @@ final class Index {
                     skipBody = false
                   } else if !responseOnly(line) {
                     autoreleasepool { l.line(line, expected: expected) }
+                  }
+                  if let last = l.page?.ends.indices.last, l.page?.ends[last] != pos + end + 1 {
+                    if large && !skipBody && l.page!.ends[last] > l.offset {
+                      l.page!.ends[last] = pos + end + 1
+                    } else { l.pageInvalid = true }
                   }
                   l.offset = pos + end + 1
                   line.removeAll(keepingCapacity: true)

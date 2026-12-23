@@ -164,6 +164,46 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     r.bad += l.bad
     r.issues += l.issues.filter { ($0.time ?? 0) <= now }
   }
+  // Physical rollout IDs and logical thread IDs diverge after a revert.
+  func prefix(_ child: Log, _ start: Double, _ base: Usage) -> Bool {
+    var node = child, seen = Set<String>(), latest: Event?
+    while let p = node.page, !p.source.isEmpty {
+      guard seen.insert(node.id).inserted, !node.pageInvalid, node.bad == 0,
+        grouped[node.id]?.count == 1, grouped[p.source]?.count == 1,
+        let src = logs[p.source], let head = src.page, !src.pageInvalid, src.bad == 0,
+        let end = p.end, end == p.first, end > head.first,
+        end - head.first <= head.ends.count, head.ends[end - head.first - 1] == p.bytes,
+        src.origin ? src.foreignMeta == 0 : src.foreignMeta == 1 else { return false }
+      let owner = src.origin ? src.id : src.foreignID
+      if node.origin {
+        guard !p.fork.isEmpty, p.cutoff == end else { return false }
+        // A logical parent may itself inherit the requested prefix through multiple forks.
+        var logical = p.fork
+        while logical != owner {
+          guard seen.insert(logical).inserted, grouped[logical]?.count == 1,
+            let parent = logs[logical], parent.origin, parent.foreignMeta == 0,
+            !parent.pageInvalid, parent.bad == 0, let link = parent.page,
+            let stop = link.end, stop == link.first, stop == link.cutoff, stop >= end,
+            grouped[link.source]?.count == 1, let next = logs[link.source],
+            next.origin, next.foreignMeta == 0, next.id == link.fork,
+            !next.pageInvalid, next.bad == 0, let segment = next.page,
+            stop > segment.first, stop - segment.first <= segment.ends.count,
+            segment.ends[stop - segment.first - 1] == link.bytes,
+            next.id == src.id || segment.first >= end else { return false }
+          logical = next.id
+        }
+      } else {
+        guard owner == node.foreignID, p.fork == head.fork, p.cutoff == head.cutoff,
+          p.fork.isEmpty || (p.cutoff ?? Int.max) <= end else { return false }
+      }
+      if latest == nil {
+        latest = src.events.last { ($0.ordinal ?? Int.max) < end && ($0.total != nil || $0.last != nil) }
+      }
+      node = src
+    }
+    guard node.origin, node.page?.first == 0, let x = latest else { return false }
+    return x.t < start && x.total == base && base.valid
+  }
   func proven(_ l: Log, _ e: Event, _ u: Usage, _ v: Usage, _ task: [Event]) -> Bool {
     guard !l.origin, l.foreignMeta == 1, let source = l.foreignID, source != l.id,
       grouped[l.id]?.count == 1, grouped[source]?.count == 1,
@@ -178,20 +218,27 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     // Require the source frontier, not just a matching historical prefix.
     let baseline = u.diff(v)
     guard baseline.valid else { return false }
-    for x in prior.events where x.t <= start.t {
-      guard let total = x.total else {
-        if x.last != nil { return false }
-        continue
+    if l.page != nil {
+      guard prefix(l, start.t, baseline) else { return false }
+    } else {
+      for x in prior.events where x.t <= start.t {
+        guard let total = x.total else {
+          if x.last != nil { return false }
+          continue
+        }
+        guard total.valid, baseline.diff(total).valid, x.t < start.t,
+          x.t != latest || total == baseline else { return false }
       }
-      guard total.valid, baseline.diff(total).valid, x.t < start.t,
-        x.t != latest || total == baseline else { return false }
     }
     for other in logs.values {
       for x in other.events where x.t <= now {
         // A copied cumulative snapshot may acquire a new timestamp and turn.
         // Block speculative recovery only; independent metered turns are not duplicates.
         if other.id != l.id && (x.turn == e.turn || x.total == u) { return false }
-        if other.id == l.id && x == e { continue }
+        if other.id == l.id && x.t == e.t {
+          var same = x; same.ordinal = e.ordinal
+          if same == e { continue }
+        }
         if !e.eid.isEmpty && x.eid == e.eid { return false }
         if x.t == e.t && (x.total == u || x.last == v) { return false }
       }
@@ -284,9 +331,11 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
           } else if old == nil, l.origin, !l.fork.isEmpty, l.parent.isEmpty, !e.turn.isEmpty,
             !inherited.contains(e.turn), let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n,
             let ancestor = logs[l.fork], ancestor.origin,
-            ancestor.events.contains(where: { event in
+            (l.page == nil ? ancestor.events.contains(where: { event in
               event.t <= e.t && event.total.map { $0.valid && u.diff($0) == v } == true
-            })
+            }) : (tasks[e.turn]?.first.map { start in
+              start.kind == "task_started" && start.t < e.t && prefix(l, start.t, u.diff(v))
+            } == true))
           {
             d = v
             r.confirmed += 1

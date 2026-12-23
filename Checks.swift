@@ -274,6 +274,46 @@ func tests() throws {
       prior.events[1] = token(1.5, "old", 80, 80)
       try check(run(prior, branch).foreignTokens == 0, "rollback invalidates old baseline")
     }
+    do {
+      var source = parent, leaf = branch
+      source.page = Page(first: 0, fork: "", cutoff: nil, source: "", end: nil, bytes: nil, ends: [20, 80, 130])
+      source.events[0].ordinal = 1
+      var later = token(1.5, "old", 150, 50); later.ordinal = 2
+      source.events.append(later)
+      leaf.page = Page(first: 2, fork: "", cutoff: nil, source: "source", end: 2, bytes: 80, ends: [20, 50, 100, 150])
+      for i in leaf.events.indices { leaf.events[i].ordinal = 3 + i }
+      try check(run(source, leaf).foreignTokens == 10500, "explicit retained prefix excludes discarded suffix")
+      var invalid = leaf; invalid.page = Page(first: 3, fork: "", cutoff: nil, source: "source", end: 3, bytes: 130)
+      try check(run(source, invalid).foreignTokens == 0, "included newer vector blocks stale recovery")
+      invalid.page = Page(first: 2, fork: "", cutoff: nil, source: "source", end: 2, bytes: 79)
+      try check(run(source, invalid).skipped == 1, "wrong byte boundary")
+      var damaged = source; damaged.pageInvalid = true
+      try check(run(damaged, leaf).skipped == 1, "broken ordinal chain")
+      var fork = log("child", leaf.events, "source")
+      fork.page = Page(first: 2, fork: "source", cutoff: 2, source: "new", end: 2, bytes: 80)
+      try check(run(source, fork).retained == 1, "missing physical page")
+      fork.page = Page(first: 2, fork: "source", cutoff: 2, source: "source", end: 2, bytes: 80)
+      try check(run(source, fork).confirmed == 1, "logical fork at exclusive cutoff")
+      var nested = fork; nested.id = "nested"; nested.fork = fork.id
+      nested.page = Page(first: 2, fork: fork.id, cutoff: 2, source: "source", end: 2, bytes: 80)
+      nested.events = nested.events.map { var x = $0; x.turn = "nested"; x.eid = ""; return x }
+      try check(run(source, fork, nested).confirmed == 2, "fork inside inherited prefix")
+      var middle = fork; middle.id = "bridge"; middle.events = []
+      middle.page = Page(first: 2, fork: "source", cutoff: 2, source: "source", end: 2, bytes: 80, ends: [30])
+      var deep = fork; deep.fork = middle.id; deep.events = []
+      deep.page = Page(first: 3, fork: middle.id, cutoff: 3, source: middle.id, end: 3, bytes: 30)
+      try check(run(source, middle, deep, nested).confirmed == 1, "multi-hop prefix proof")
+      middle.pageInvalid = true
+      try check(run(source, middle, deep, nested).retained == 1, "broken intermediate hop")
+      fork.page = Page(first: 2, fork: "source", cutoff: 1, source: "source", end: 2, bytes: 80)
+      try check(run(source, fork).retained == 1, "logical and physical cutoffs disagree")
+      var parsed = Log()
+      let header = Data(#"{"ordinal":2,"type":"session_meta","payload":{"id":"source","history_base":{"thread_id":"source","end_ordinal_exclusive":2,"end_byte_offset":80}}}"#.utf8)
+      parsed.line(header, expected: "replacement")
+      try check(parsed.page?.ends == [header.count + 1] && parsed.page?.bytes == 80 && parsed.foreignID == "source", "replacement metadata parsed")
+      parsed.line(Data(#"{"ordinal":4,"type":"response_item"}"#.utf8), expected: "replacement")
+      try check(parsed.pageInvalid, "ordinal gap invalidates proof")
+    }
     let ok = run(parent,branch)
     try check(ok.foreignTokens == 10500 && ok.foreignUSD == Decimal(39200)/1000000 && ok.all.tokens == 10600 && ok.duplicate == 1,"proven foreign only once")
     try check(run(branch).skipped == 1 && compute([parent,branch],day+2).foreignTokens == 0,"absent source or future")
