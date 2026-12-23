@@ -148,8 +148,13 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   let grouped = Dictionary(grouping: files, by: { $0.id })
   var logs = [String: Log]()
   var archived = Set<String>()
+  var proofs = [String: Log]()
   for id in grouped.keys.sorted() {
-    let parts = grouped[id]!
+    let parts = grouped[id]!.filter { $0.proofStamp == nil }
+    if parts.isEmpty {
+      if grouped[id]?.count == 1 { proofs[id] = grouped[id]?.first }
+      continue
+    }
     if parts.allSatisfy({ $0.archive }) { archived.insert(id) }
     let ordered = parts.sorted { $0.events.count > $1.events.count }
     var l = ordered[0]
@@ -170,7 +175,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     while let p = node.page, !p.source.isEmpty {
       guard seen.insert(node.id).inserted, !node.pageInvalid, node.bad == 0,
         grouped[node.id]?.count == 1, grouped[p.source]?.count == 1,
-        let src = logs[p.source], let head = src.page, !src.pageInvalid, src.bad == 0,
+        let src = logs[p.source] ?? proofs[p.source], let head = src.page, !src.pageInvalid, src.bad == 0,
         let end = p.end, end == p.first, end > head.first,
         end - head.first <= head.ends.count, head.ends[end - head.first - 1] == p.bytes,
         src.origin ? src.foreignMeta == 0 : src.foreignMeta == 1 else { return false }
@@ -207,7 +212,8 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   func proven(_ l: Log, _ e: Event, _ u: Usage, _ v: Usage, _ task: [Event]) -> Bool {
     guard !l.origin, l.foreignMeta == 1, let source = l.foreignID, source != l.id,
       grouped[l.id]?.count == 1, grouped[source]?.count == 1,
-      let prior = logs[source], prior.origin, !e.turn.isEmpty,
+      let prior = logs[source] ?? proofs[source], prior.origin, !e.turn.isEmpty,
+      prior.proofStamp == nil || l.page?.source.isEmpty == false,
       u.valid, v.valid, v.n > 0, u.n > v.n,
       let start = task.first, start.kind == "task_started", start.t < e.t,
       let meta = l.foreignTime, meta <= start.t,
@@ -230,7 +236,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
           x.t != latest || total == baseline else { return false }
       }
     }
-    for other in logs.values {
+    for other in files {
       for x in other.events where x.t <= now {
         // A copied cumulative snapshot may acquire a new timestamp and turn.
         // Block speculative recovery only; independent metered turns are not duplicates.

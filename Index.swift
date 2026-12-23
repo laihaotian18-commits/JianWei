@@ -139,6 +139,8 @@ struct Page: Codable, Equatable {
 struct Log: Codable, Equatable {
   var page: Page?, pageInvalid = false
   var rawPageOffsets: Bool? = true
+  // A compressed prefix is evidence only, never a billable rollout.
+  var proofStamp: String?
   fileprivate mutating func oversized(_ env: Envelope, expected: String, rawEnd: Int) {
     let data = Data(env.bytes)
     guard !env.failed, !env.quoted, env.arrays == 0,
@@ -377,6 +379,104 @@ final class Index {
     }
   }
   private var dirs = [URL: String](), paths = [URL: String]()
+  private var archives = [String: [URL]](), watched = [URL: String]()
+  private var failedProofs = [String: Double]()
+  var decoder = ["/usr/bin/zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"]
+    .first(where: fm.isExecutableFile(atPath:))
+  var decodes = 0, proofBytes = 0
+  private func version(_ a: stat) -> String {
+    key(a) + "_\(a.st_size)_\(a.st_mtimespec.tv_sec)_\(a.st_mtimespec.tv_nsec)_\(a.st_ctimespec.tv_sec)_\(a.st_ctimespec.tv_nsec)_\(a.st_nlink)"
+  }
+  private func version(_ url: URL) -> String {
+    var a = stat()
+    return lstat(url.path, &a) == 0 ? version(a) : "-"
+  }
+  private func decode(_ url: URL, _ id: String, _ limit: Int, _ stamp: String,
+                      _ deadline: Double, _ executable: String) throws -> Log {
+    let file = try safeOpen(url)
+    defer { try? file.close() }
+    var a = stat()
+    guard fstat(file.fileDescriptor, &a) == 0, version(a) == stamp,
+      a.st_size > 0, a.st_size <= 64 << 20 else { throw Failure.read }
+    let process = Process(), pipe = Pipe(), reader = pipe.fileHandleForReading
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.environment = [:]
+    process.arguments = ["-dcq", "-M32MB"]
+    process.standardInput = file; process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
+    try process.run(); decodes += 1
+    let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + max(0, deadline - ProcessInfo.processInfo.systemUptime), execute: timeout)
+    defer {
+      timeout.cancel(); try? reader.close()
+      if process.isRunning { process.terminate() }
+      process.waitUntilExit()
+    }
+    var log = Log(), pos = 0, env = Envelope()
+    while pos < limit {
+      guard ProcessInfo.processInfo.systemUptime < deadline,
+        let block = try reader.read(upToCount: min(65536, limit - pos)), !block.isEmpty else { throw Failure.read }
+      proofBytes += block.count
+      try autoreleasepool {
+        var start = 0
+        while start < block.count {
+          let end = block[start...].firstIndex(of: 10) ?? block.count
+          env.push(block[start..<end])
+          guard !env.failed else { throw Failure.read }
+          if end < block.count {
+            guard !env.quoted, env.arrays == 0 else { throw Failure.read }
+            log.line(Data(env.bytes), expected: id, rawEnd: pos + end + 1)
+            log.offset = pos + end + 1
+            guard !log.pageInvalid, log.bad == 0, let page = log.page, page.ends.last == log.offset,
+              page.ends.count <= 20000, log.events.count <= 10000 else { throw Failure.read }
+            env = Envelope()
+          }
+          start = end + 1
+        }
+      }
+      pos += block.count
+    }
+    // Probe EOF for decoder errors on a complete frame; never drain an unused suffix.
+    if try reader.read(upToCount: 1)?.isEmpty != false {
+      process.waitUntilExit()
+      guard process.terminationStatus == 0 else { throw Failure.read }
+    }
+    guard log.offset == limit, version(url) == stamp, ProcessInfo.processInfo.systemUptime < deadline,
+      log.origin ? log.id == id && log.foreignMeta == 0 : log.foreignMeta == 1 && log.foreignID != nil
+    else { throw Failure.read }
+    log.id = id; log.archive = true; log.proofStamp = stamp
+    return log
+  }
+  private func attachProofs(_ next: inout [String: Log], _ catalog: [String: [URL]]) throws {
+    for k in next.keys.filter({ $0.hasPrefix("-") }) { next.removeValue(forKey:k) }
+    watched = [:]
+    guard !catalog.isEmpty, let decoder, fm.isExecutableFile(atPath: decoder) else { return }
+    failedProofs = failedProofs.filter { $0.value > ProcessInfo.processInfo.systemUptime }
+    let plain = Set(next.values.map(\.id))
+    var queue = next.values.compactMap(\.page).filter { !$0.source.isEmpty }.sorted { ($0.bytes ?? 0) < ($1.bytes ?? 0) }
+    var seen = Set<String>(), budget = 64 << 20
+    let deadline = ProcessInfo.processInfo.systemUptime + 6
+    while let p = queue.popLast() {
+      let id = p.source
+      guard !plain.contains(id), let candidates = catalog[id], candidates.count == 1,
+        let url = candidates.first, let n = p.bytes, n > 0, n <= 32 << 20, n <= budget,
+        p.end == p.first, seen.count < 8, seen.insert(id).inserted else { continue }
+      budget -= n
+      let stamp = version(url), k = "-" + stamp + "_\(n)"
+      watched[url] = stamp
+      let log: Log
+      if let cached = files[k], cached.proofStamp == stamp, cached.id == id, cached.offset == n {
+        log = cached
+      } else {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now < deadline, (failedProofs[k] ?? 0) <= now else { continue }
+        do { log = try decode(url, id, n, stamp, deadline, decoder) }
+        catch { failedProofs[k] = now + 60; continue }
+        try save(k, log)
+      }
+      next[k] = log
+      if let parent = log.page, !parent.source.isEmpty { queue.append(parent) }
+    }
+  }
   private func key(_ a: stat) -> String {
     "\(a.st_dev)_\(a.st_ino)_\(a.st_birthtimespec.tv_sec)_\(a.st_birthtimespec.tv_nsec)"
   }
@@ -389,7 +489,9 @@ final class Index {
   var inventories = 0
   func poll(_ root: URL) throws -> [Log]? {
     bytes = 0
-    guard !dirs.isEmpty, errors == 0, dirs.allSatisfy({ mark($0.key) == $0.value }) else {
+    guard !dirs.isEmpty, errors == 0, !failedProofs.values.contains(where: { $0 <= ProcessInfo.processInfo.systemUptime }),
+      watched.allSatisfy({ version($0.key) == $0.value }),
+      dirs.allSatisfy({ mark($0.key) == $0.value }) else {
       return try scan(root)
     }
     var changed = [URL]()
@@ -412,6 +514,7 @@ final class Index {
     var work = [(URL, Bool)]()
     var newDirs = dirs
     var newPaths = paths
+    var catalog = only == nil ? [:] : archives
     if let only {
       work = only.map { ($0, files[paths[$0]!]!.archive) }
     } else {
@@ -442,6 +545,9 @@ final class Index {
             newDirs[url] = mark(url)
           } else if url.pathExtension == "jsonl" {
             work.append((url, name != "sessions"))
+          } else if name == "archived_sessions", url.lastPathComponent.hasSuffix(".jsonl.zst") {
+            let id = String(url.lastPathComponent.dropLast(10).suffix(36))
+            if UUID(uuidString: id) != nil { catalog[id, default: []].append(url) }
           }
         }
       }
@@ -532,6 +638,8 @@ final class Index {
       } catch Failure.storage { throw Failure.storage } catch { errors += 1 }
     }
     if errors > 0 && next.isEmpty { throw Failure.read }
+    try attachProofs(&next, catalog)
+    archives = catalog
     if errors == 0 {
       for k in files.keys where next[k] == nil {
         guard k.allSatisfy({ $0.isNumber || $0 == "_" || $0 == "-" }) else { throw Failure.storage }

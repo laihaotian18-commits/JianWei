@@ -534,6 +534,68 @@ func tests() throws {
     let base = try record(0, 0, "session_meta", ["id":id]) + meter(1, 1, "old", 100, 100)
     let empty = try page(id, 2, base.count)
     let child = try page(mid, 3, empty.count) + record(4, 3, "event_msg", ["type":"task_started", "turn_id":"fresh"]) + meter(5, 4, "fresh", 140, 40)
+    if let zstd = try Index().decoder {
+      let archiveRoot = try scratch()
+      defer { try? fm.removeItem(at: archiveRoot) }
+      let archive = archiveRoot.appendingPathComponent("archived_sessions")
+      try fm.createDirectory(at: archive, withIntermediateDirectories: true)
+      func packed(_ data: Data) throws -> Data {
+        let proc = Process(), input = Pipe(), output = Pipe()
+        proc.executableURL = URL(fileURLWithPath:zstd); proc.arguments = ["-qc"]
+        proc.standardInput = input; proc.standardOutput = output
+        try proc.run(); try input.fileHandleForWriting.write(contentsOf:data); try input.fileHandleForWriting.close()
+        let bytes = output.fileHandleForReading.readDataToEndOfFile(); proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { throw Failure.check }; return bytes
+      }
+      func z(_ name: String) -> URL { archive.appendingPathComponent("rollout-\(name).jsonl.zst") }
+      let a = z(id), b = z(mid), db = archiveRoot.appendingPathComponent("proof.sqlite").path
+      let candidate = archive.appendingPathComponent("rollout-\(UUID().uuidString.lowercased()).jsonl")
+      try child.write(to:candidate)
+      let cold = try Index(db)
+      func read(_ i: Index) throws -> Report { compute(try i.scan(archiveRoot), now) }
+      try check(try read(cold).skipped == 1 && cold.decodes == 0, "missing compressed ancestry")
+      let firstFrame = try packed(base), secondFrame = try packed(empty)
+      try firstFrame.write(to:a); try secondFrame.write(to:b)
+      try firstFrame.write(to:z(UUID().uuidString.lowercased()))
+      let verified = try read(cold)
+      try check(verified.all.tokens == 40 && verified.foreignTokens == 40 && verified.gaps == 0
+        && cold.decodes == 2 && cold.proofBytes == base.count + empty.count, "only referenced prefixes, never bill archive")
+      let warm = try Index(db)
+      try check(try read(warm) == verified && warm.decodes == 0 && warm.bytes == 0 && warm.poll(archiveRoot) == nil, "warm proof cache")
+      let snapshot = Array(warm.files.values)
+      let billable = snapshot.filter { $0.proofStamp == nil }
+      try check(billable.count == 1 && compute(snapshot.filter { $0.proofStamp != nil },now).all.tokens == 0,
+        "proof pages alone cannot bill")
+      let sameTurn = log("peer", [token(3, "fresh", 19, 19)])
+      try check(compute(snapshot + [sameTurn],now).skipped == 1, "compressed proof does not override shared meter")
+      let replay = log("peer", [token(5, "other", 140, 140)])
+      try check(compute(snapshot + [replay],now).foreignTokens == 0, "retimed replay blocks compressed recovery")
+      var wrong = snapshot
+      if let pos = wrong.firstIndex(where: { $0.id == mid }) { wrong[pos].foreignID = "unrelated" }
+      try check(compute(wrong,now).skipped == 1, "wrong compressed segment owner")
+      let unavailable = try Index(); unavailable.decoder = nil
+      try check(try read(unavailable).skipped == 1 && unavailable.decodes == 0, "missing decoder")
+      let duplicate = z("copy-" + id)
+      try firstFrame.write(to:duplicate)
+      try check(try read(warm).skipped == 1, "ambiguous compressed source")
+      try fm.removeItem(at:duplicate)
+      try check(try read(warm) == verified, "unique archive restored")
+      try Data(repeating:0, count:firstFrame.count).write(to:a)
+      try check(try compute(warm.poll(archiveRoot) ?? [],now).skipped == 1, "in-place corrupt archive invalidates proof")
+      try firstFrame.dropLast().write(to:a, options:.atomic)
+      try check(try read(warm).skipped == 1, "truncated frame")
+      try firstFrame.write(to:a, options:.atomic)
+      let suffix = try meter(3, 3, "fresh", 140, 40)
+      try packed(empty + suffix).write(to:b, options:.atomic)
+      try check(try read(warm) == verified, "discarded suffix not decoded as evidence")
+      let tooLarge = try page(mid, 3, 33 << 20) + child.dropFirst(try page(mid, 3, empty.count).count)
+      try tooLarge.write(to:candidate, options:.atomic)
+      let limited = try Index()
+      try check(try read(limited).skipped == 1 && limited.decodes == 0, "oversized prefix rejected before decoding")
+      try child.write(to:candidate, options:.atomic)
+      try fm.removeItem(at:a)
+      try check(try read(warm).skipped == 1, "removed root revokes cached proof")
+    } else { print("SKIP compressed archive fixtures: zstd unavailable") }
     try base.write(to: url(id)); try empty.write(to: url(mid)); try child.write(to: url(UUID().uuidString.lowercased()))
     let path = root.appendingPathComponent("index.sqlite").path
     let live = try Index(path)
