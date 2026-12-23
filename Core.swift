@@ -237,7 +237,12 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         if other.id != l.id {
           // A verified page can share turn markers, never another meter for that turn.
           if x.total == u { return false }
-          if x.turn == e.turn && (l.page == nil || x.total != nil || x.last != nil) { return false }
+          if x.turn == e.turn {
+            // Only the verified source chain supplies offsets; peers supply event evidence.
+            guard l.page != nil, other.bad == 0,
+              x.kind == "task_started" || x.kind == "task_complete",
+              x.total == nil, x.last == nil else { return false }
+          }
         }
         if other.id == l.id && x.t == e.t {
           var same = x; same.ordinal = e.ordinal

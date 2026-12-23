@@ -285,6 +285,36 @@ func tests() throws {
       try check(run(source, leaf).foreignTokens == 10500, "explicit retained prefix excludes discarded suffix")
       let marker = log("marker", [Event(t: day + 1, kind: "task_started", turn: "fresh")])
       try check(run(source, leaf, marker).foreignTokens == 10500, "shared marker without usage")
+      do {
+        var peers = (0..<4).map { log("peer-\($0)", []) }
+        for i in peers.indices {
+          for (type, kind) in [("event_msg", "task_started"), ("turn_context", ""), ("event_msg", "task_complete")] {
+            let item: J = ["timestamp":simple.string(from: Date(timeIntervalSince1970:day + 1)),
+              "type":type, "payload":["type":kind, "turn_id":"fresh"]]
+            peers[i].line(try JSONSerialization.data(withJSONObject:item), expected:peers[i].id)
+          }
+        }
+        try check(peers.allSatisfy { $0.turn.isEmpty && $0.events.map(\.turn) == ["fresh", "fresh"] && $0.events.map(\.kind) == ["task_started", "task_complete"] }, "parse boundary-only peers")
+        for i in peers.indices { peers[i].pageInvalid = true }
+        var unreadable = peers; unreadable[0].bad = 1
+        try check(compute([source, leaf] + unreadable, now).skipped == 1, "unreadable peer prevents proof")
+        let clean = compute([source, leaf] + peers, now)
+        try check(clean.foreignTokens == 10500 && clean.all.tokens == run(source, leaf).all.tokens
+          && clean.all.usd == run(source, leaf).all.usd, "four boundary peers do not rebill")
+        try check(compute([parent, branch] + peers, now).skipped == 1, "shared markers still block unpaged recovery")
+        var broken = leaf; broken.pageInvalid = true
+        try check(compute([source, broken] + peers, now).foreignTokens == 0, "invalid prefix with markers")
+        for kind in ["token_count", "agent_message"] {
+          var ambiguous = peers
+          ambiguous[1].events.append(Event(t: day + 1.2, kind: kind, turn: "fresh"))
+          try check(compute([source, leaf] + ambiguous, now).skipped == 1, "not a boundary: \(kind)")
+        }
+        peers[3].events.insert(token(1.3, "fresh", 31, 31), at: 1)
+        let conflict = compute([source, leaf] + peers, now)
+        let control = compute([source, leaf] + peers, now, recoverForeign: false)
+        try check(conflict.foreignTokens == 0 && conflict.skipped == 1 && conflict.all == control.all,
+          "one different meter among four peers blocks recovery and cost")
+      }
       var peer = marker; peer.events.append(token(1.2, "fresh", 23, 23))
       try check(run(source, leaf, peer).skipped == 1, "shared metered turn stays unresolved")
       var replay = first; replay.turn = "other"; replay.eid = ""; replay.t = day + 1.4
