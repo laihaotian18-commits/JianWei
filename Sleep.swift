@@ -63,7 +63,9 @@ struct SleepReader {
       pending.append(chunk)
       while let end = pending.firstIndex(of: 10) {
         let line = pending[..<end]
-        if line.count >= 26 && (result.earliest.isInfinite || line.dropFirst(26).prefix(16).contains(83)) {
+        // Avoid date parsing for unrelated activity while draining the pipe.
+        let category = line.dropFirst(25).drop(while: { $0 == 32 || $0 == 9 })
+        if line.count >= 26 && (result.earliest.isInfinite || category.starts(with: "Sleep".utf8)) {
           autoreleasepool { result.parse(String(decoding: line, as: UTF8.self)) }
         }
         pending.removeSubrange(...end)

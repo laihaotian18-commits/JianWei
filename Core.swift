@@ -137,7 +137,9 @@ struct Report: Equatable {
   }
 }
 struct Finger: Hashable { let t: Double, turn: String, u: Usage }
-func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(), recoverForeign: Bool = true) -> Report {
+// Observe only actual gaps, never join unrelated sessions by timestamp.
+func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
+             recoverForeign: Bool = true, auditGap: ((String, Log, Event) -> Void)? = nil) -> Report {
   var r = Report()
   r.now = now
   r.day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
@@ -299,6 +301,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(), 
                     ? "invalidLast" : e.last!.n > u.n ? "lastExceedsTotal" : "firstMismatch"
             r.skipped += 1
             r.gap(e.t, reason)
+            auditGap?(reason, l, e)
             continue
           }
         }
@@ -317,6 +320,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(), 
         if let reason = retainedReason {
           r.retained += 1
           r.gap(e.t, reason)
+          auditGap?(reason, l, e)
           if e.t >= day { r.recoveredToday += d.n }
         }
         if e.t >= day {

@@ -267,6 +267,24 @@ func tests() throws {
     let retained = run(parent,missing)
     try check(retained.retained == 1 && retained.recoveredToday == 10500 && retained.foreignTokens == 0 && retained.all.tokens == 10600,"retained not added twice")
   }
+  do {
+    let start = Event(t: day + 5, kind: "task_started", turn: "alpha")
+    let end = Event(t: day + 105, kind: "task_complete", turn: "alpha")
+    let first = token(10, "alpha", 750, 50)
+    let kept = log("kept", [start, first, first, end])
+    let pending = Log(id: "pending", events: [token(10, "beta", 900, 60), token(20, "beta", 930, 30)])
+    let window = SleepWindow(spans: [Span(day + 30, day + 45)])
+    var seen = [String: String]()
+    let report = compute([pending, kept], now, sleep: window) { reason, file, _ in
+      seen[file.id] = reason
+    }
+    try check(seen == ["kept": "firstRetainLast", "pending": "noOrigin"], "same timestamp distinct gaps")
+    try check(report.retained == 1 && report.skipped == 1 && report.duplicate == 1, "audit after dedup")
+    try check(report.all.tokens == 80 && report.recoveredToday == 50 && report.groups["pending"]?.tokens == 30, "unknown baseline not billed")
+    try check(report.all.usd == Decimal(640) / 1_000_000 && report.all.priced == 80, "charge accepted deltas once")
+    try check(report.all.time == 85 && report.sum == 85, "sleep excluded independently of gaps")
+    try check(report == compute([kept, pending], now, sleep: window), "audit and file order neutral")
+  }
   let a = token(1, "x", 100, 100)
   let b = token(2, "y", 130, 30)
   let p = log("P", [a])
@@ -628,7 +646,10 @@ func stress() throws {
           print("sleepReadSegments", ledger.history?.spans.count ?? 0, "windowSegments", window.spans.count)
           guard ledger.history?.spans.isEmpty == false || window.estimated else { throw Failure.check }
           let before = compute(logs, t, recoverForeign: false)
-          let r = compute(logs, t, sleep: window)
+          var gaps = [(String, Log, Event)]()
+          let r = compute(logs, t, sleep: window) { gaps.append(($0, $1, $2)) }
+          guard gaps.count == r.retained + r.skipped,
+            r == compute(logs, t, sleep: window) else { throw Failure.check }
           let control = compute(logs, t)
           guard control.all.tokens == r.all.tokens, control.all.usd == r.all.usd,
             r.all.tokens - before.all.tokens == r.foreignTokens, r.all.usd - before.all.usd == r.foreignUSD else { throw Failure.check }
@@ -636,12 +657,8 @@ func stress() throws {
           print("gaps", before.gaps, r.gaps, "retained", r.retained, r.recoveredToday, "skipped", r.skipped, "delta", r.foreignTokens, r.foreignUSD, "tokens", r.all.tokens, "usd", r.all.usd)
           // Read-only evidence classification; never pass indirect matches to Stats.add.
           var indirect = 0, unresolved = 0
-          for issue in r.issues where issue.reason == "firstRetainLast" && (issue.time ?? 0) >= r.day {
-            let candidates = logs.filter { l in
-              l.origin && !l.fork.isEmpty && l.events.first(where: { $0.total != nil })?.t == issue.time
-            }
-            guard candidates.count == 1, let branch = candidates.first,
-              let e = branch.events.first(where: { $0.total != nil }), let u = e.total, u.valid,
+          for (reason, branch, e) in gaps where reason == "firstRetainLast" && e.t >= r.day {
+            guard branch.origin, !branch.fork.isEmpty, let u = e.total, u.valid,
               let v = e.last, v.valid, let start = branch.events.first(where: { $0.kind == "task_started" && $0.turn == e.turn && $0.t < e.t })
             else { unresolved += 1; continue }
             let linked = logs.contains { source in
@@ -652,8 +669,8 @@ func stress() throws {
           }
           print("retainedIndirect", indirect, "retainedUnresolved", unresolved)
           var proofs = [String:Int]()
-          for l in logs where !l.origin {
-            guard let e = l.events.first(where: { $0.t <= t && $0.total != nil }), let u = e.total, u.n > 0 else { continue }
+          for (reason, l, e) in gaps where reason == "noOrigin" {
+            guard let u = e.total else { throw Failure.check }
             let why: String
             if l.foreignMeta != 1 || l.foreignID == nil { why = "missingOrAmbiguousMeta" }
             else if let source = logs.first(where: { $0.id == l.foreignID && $0.origin }) {
