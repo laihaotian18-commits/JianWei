@@ -174,8 +174,11 @@ final class Watch {
     #if WATCHCHECK
       if suppressEventRefresh { return }
     #endif
+    // Coalesce closed-panel notifications only when the active poll is already due within 5 s.
+    if !visible && nextPoll <= ProcessInfo.processInfo.systemUptime + 5 { return }
     store.refresh()
   }
+  private var nextPoll = Double.infinity
   func schedule() {
     fallback?.cancel()
     if visible && activity == nil {
@@ -188,6 +191,7 @@ final class Watch {
     }
     let idle = ProcessInfo.processInfo.systemUptime - store.lastWrite
     let delay = visible ? 2 : stream == nil || idle < 60 ? 5 : idle < 300 ? 10 : 20
+    nextPoll = ProcessInfo.processInfo.systemUptime + Double(delay)
     let t = DispatchSource.makeTimerSource(queue: .main)
     t.schedule(deadline: .now() + Double(delay), leeway: .milliseconds(80))
     t.setEventHandler { [weak self] in
@@ -242,7 +246,29 @@ final class Watch {
     }
   }
 }
-#if !WATCHCHECK
+#if OFFLINE_MEASURE
+  // Use the production worker and watcher without creating NSApplication or a status item.
+  @main enum OfflineMeasure {
+    static func main() throws {
+      let store = Store(cache: try Index("")) // private temporary SQLite database
+      let watch = Watch(store)
+      var started = false
+      store.changed = {
+        guard store.report != nil, store.message.isEmpty else { exit(2) }
+        guard !started else { return }
+        started = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+          malloc_zone_pressure_relief(nil, 0)
+          measureClosed()
+        }
+      }
+      watch.start()
+      store.refresh(force: true)
+      withExtendedLifetime(watch) { RunLoop.main.run() }
+      exit(4)
+    }
+  }
+#elseif !WATCHCHECK
   @main final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     static func main() {
       let ns = NSApplication.shared

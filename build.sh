@@ -4,6 +4,10 @@ root=${0:A:h}
 cd "$root"
 mkdir -p Release
 flags=(-swift-version 5 -target arm64-apple-macosx14.0 -O -whole-module-optimization)
+if [[ ${1:-} == offline-measure ]]; then
+  swiftc $flags -D OFFLINE_MEASURE Index.swift Sleep.swift Core.swift App.swift -o Release/offline-measure
+  exec Release/offline-measure
+fi
 if [[ ${1:-} == watch ]]; then
   swiftc $flags -D WATCHCHECK Index.swift Sleep.swift Core.swift App.swift WatchChecks.swift -o Release/watch-check
   Release/watch-check "${2:-}"

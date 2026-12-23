@@ -22,17 +22,17 @@ func union(_ spans: [Span], _ start: Double, _ end: Double) -> [Span] {
   return result
 }
 func duration(_ spans: [Span]) -> Double { spans.reduce(0) { $0 + $1.b - $1.a } }
-struct Rate { let input, cache, output: Decimal }
-let shortRate = Rate(input: 8, cache: Decimal(4) / 10, output: 40)
-let longRate = Rate(input: 16, cache: Decimal(8) / 10, output: 60)
+// Exact units of 10^-7 USD per token; parsed counts are below 10^12.
+struct Rate { let input, cache, output: Int }
+let shortRate = Rate(input: 80, cache: 4, output: 400)
+let longRate = Rate(input: 160, cache: 8, output: 600)
 // Standard API equivalent, 2026-12-23. Input already includes cache reads.
 func cost(_ u: Usage, _ model: String, _ t: Double) -> Decimal? {
   guard u.valid, model == "gpt-6.3-astra", t >= priceStart else { return nil }
   let r = u.i > 272_000 ? longRate : shortRate
-  let input = Decimal(u.i - u.c) * r.input
-  let cache = Decimal(u.c) * r.cache
-  let output = Decimal(u.o) * r.output
-  return (input + cache + output) / 1_000_000
+  guard u.n <= Int.max / 600 else { return nil }
+  let units = (u.i - u.c) * r.input + u.c * r.cache + u.o * r.output
+  return Decimal(sign: .plus, exponent: -7, significand: Decimal(units))
 }
 let priceStart = simple.date(from: "2026-12-23T00:00:00+08:00")!.timeIntervalSince1970
 func money(_ n: Decimal) -> String {
@@ -100,7 +100,7 @@ struct Stats: Equatable {
     missing = Set<String>(), bins = Array(repeating: 0, count: 48)
   var spans = [Span](), latest = 0.0, running = false, status = "最近活跃", estimated = false
   var time: Double { duration(spans) }
-  mutating func add(_ u: Usage, _ e: Event, _ day: Double, _ now: Double) {
+  mutating func add(_ u: Usage, _ e: Event, _ day: Double, _ now: Double, _ charge: Decimal?) {
     tokens += u.n
     bins[min(47, max(0, Int((e.t - day) * 48 / max(1, now - day))))] += u.n
     if u.valid {
@@ -110,7 +110,7 @@ struct Stats: Equatable {
     } else {
       unknown += u.n
     }
-    if e.last == u, let v = cost(u, e.model, e.t) {
+    if e.last == u, let v = charge {
       usd += v
       priced += u.n
     } else {
@@ -408,12 +408,13 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
           if e.t >= day { r.recoveredToday += d.n }
         }
         if e.t >= day {
+          let charge = cost(d, e.model, e.t)
           if recovered {
             r.foreignTokens += d.n
-            r.foreignUSD += cost(d, e.model, e.t) ?? 0
+            r.foreignUSD += charge ?? 0
           }
-          row.add(d, e, day, now)
-          r.all.add(d, e, day, now)
+          row.add(d, e, day, now, charge)
+          r.all.add(d, e, day, now, charge)
         }
       }
       if e.t >= row.latest {

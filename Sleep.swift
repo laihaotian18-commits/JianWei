@@ -57,20 +57,33 @@ struct SleepReader {
     }
     var result = SleepReader(), pending = Data()
     let input = pipe.fileHandleForReading
+    var buffer = [UInt8](repeating: 0, count: 65536), discard = false
     while true {
-      let chunk = input.availableData
-      if chunk.isEmpty { break }
-      pending.append(chunk)
-      while let end = pending.firstIndex(of: 10) {
-        let line = pending[..<end]
+      let n = Darwin.read(input.fileDescriptor, &buffer, 65536)
+      if n < 0 && errno == EINTR { continue }
+      if n < 0 {
+        try? input.close()
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+        return nil
+      }
+      if n == 0 { break }
+      var start = 0
+      while start < n {
+        let end = buffer[start..<n].firstIndex(of: 10) ?? n
+        if pending.count + end - start > 65536 { discard = true; result.invalid = true }
+        if !discard { pending.append(contentsOf: buffer[start..<end]) }
+        start = end + 1
+        guard end < n else { break }
+        defer { pending.removeAll(keepingCapacity: true); discard = false }
+        guard !discard else { continue }
+        let line = pending
         // Avoid date parsing for unrelated activity while draining the pipe.
         let category = line.dropFirst(25).drop(while: { $0 == 32 || $0 == 9 })
         if line.count >= 26 && (result.earliest.isInfinite || category.starts(with: "Sleep".utf8)) {
           autoreleasepool { result.parse(String(decoding: line, as: UTF8.self)) }
         }
-        pending.removeSubrange(...end)
       }
-      if pending.count > 65536 { pending.removeAll(); result.invalid = true }
     }
     process.waitUntilExit()
     return process.terminationStatus == 0 && result.earliest.isFinite && !result.spans.isEmpty ? result : nil

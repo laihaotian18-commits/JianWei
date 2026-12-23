@@ -413,10 +413,11 @@ final class Index {
     }
     var log = Log(), pos = 0, env = Envelope()
     while pos < limit {
-      guard ProcessInfo.processInfo.systemUptime < deadline,
-        let block = try reader.read(upToCount: min(65536, limit - pos)), !block.isEmpty else { throw Failure.read }
-      proofBytes += block.count
       try autoreleasepool {
+        guard ProcessInfo.processInfo.systemUptime < deadline,
+          let block = try reader.read(upToCount: min(65536, limit - pos)), !block.isEmpty else { throw Failure.read }
+        proofBytes += block.count
+        defer { pos += block.count }
         var start = 0
         while start < block.count {
           let end = block[start...].firstIndex(of: 10) ?? block.count
@@ -433,7 +434,6 @@ final class Index {
           start = end + 1
         }
       }
-      pos += block.count
     }
     // Probe EOF for decoder errors on a complete frame; never drain an unused suffix.
     if try reader.read(upToCount: 1)?.isEmpty != false {
@@ -588,10 +588,11 @@ final class Index {
           var skipBody = false
           var envelope = Envelope()
           while pos < size {
-            guard let chunk = try f.read(upToCount: min(size - pos, 262144)), !chunk.isEmpty
-            else { throw Failure.changed }
-            bytes += chunk.count
-            autoreleasepool {
+            try autoreleasepool {
+              guard let chunk = try f.read(upToCount: min(size - pos, 262144)), !chunk.isEmpty
+              else { throw Failure.changed }
+              bytes += chunk.count
+              defer { pos += chunk.count }
               var start = 0
               while start < chunk.count {
                 let end = chunk[start...].firstIndex(of: 10) ?? chunk.count
@@ -624,7 +625,6 @@ final class Index {
                 start = end + 1
               }
             }
-            pos += chunk.count
           }
           if l.id.isEmpty { l.id = expected.isEmpty ? k : expected }
           l.archive = arch

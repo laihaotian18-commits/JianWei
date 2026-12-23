@@ -617,7 +617,8 @@ func tests() throws {
     func response(_ n: Int, _ body: String) -> Data {
       Data("{\"type\":\"response_item\",\"payload\":{\"ordinal\":99,\"text\":\"\(body)\"},\"ordinal\":\(n)}\r\n".utf8)
     }
-    let big = response(3, text), small = response(4, "short")
+    let marker = "synthetic_response_body_not_metadata"
+    let big = response(3, text), small = response(4, String(repeating: marker, count: 8192))
     let prefix = base + projected + big + small
     try prefix.write(to: url(id), options: .atomic)
     let edge = try page(id, 5, prefix.count)
@@ -629,6 +630,10 @@ func tests() throws {
     let source = scanned.first { $0.id == id }
     let ends = [base.count + projected.count, prefix.count - small.count, prefix.count]
     try check(source?.pageInvalid == false && source?.page?.ends.suffix(3) == ends[...], "raw offsets across projected and response lines")
+    guard let source else { throw Failure.check }
+    let metadata = try PropertyListEncoder().encode(source)
+    try check(metadata.count < 16384 && metadata.range(of: Data(marker.utf8)) == nil,
+      "paged response crossing chunks leaves no body in cached metadata")
     let verified = compute(scanned, now)
     try check(verified.foreignTokens == 60 && verified.all.tokens == 160, "long response preserves inherited prefix")
     let restart = try Index(path)
