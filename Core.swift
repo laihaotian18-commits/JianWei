@@ -177,7 +177,9 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     else { return false }
     for other in logs.values {
       for x in other.events where x.t <= now {
-        if other.id != l.id && x.turn == e.turn { return false }
+        // A copied cumulative snapshot may acquire a new timestamp and turn.
+        // Block speculative recovery only; independent metered turns are not duplicates.
+        if other.id != l.id && (x.turn == e.turn || x.total == u) { return false }
         if other.id == l.id && x == e { continue }
         if !e.eid.isEmpty && x.eid == e.eid { return false }
         if x.t == e.t && (x.total == u || x.last == v) { return false }

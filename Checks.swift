@@ -251,6 +251,28 @@ func tests() throws {
     let ok = run(parent,branch)
     try check(ok.foreignTokens == 10500 && ok.foreignUSD == Decimal(39200)/1000000 && ok.all.tokens == 10600 && ok.duplicate == 1,"proven foreign only once")
     try check(run(branch).skipped == 1 && compute([parent,branch],day+2).foreignTokens == 0,"absent source or future")
+    let shared = log("peer", [Event(t: day + 1, kind: "task_started", turn: "fresh")])
+    let overlap = run(parent, branch, shared)
+    try check(overlap.skipped == 1 && overlap.foreignTokens == 0 && overlap.all.tokens == 100,
+      "unrelated file sharing turn blocks recovery")
+    var copy = first
+    copy.t = day + 1; copy.turn = "peer-turn"; copy.eid = "peer-id"; copy.last = copy.total
+    let peer = log("peer", [copy])
+    let conflict = run(parent, branch, peer)
+    let reference = run(parent, peer)
+    try check(conflict.skipped == 1 && conflict.foreignTokens == 0 && conflict.all.tokens == reference.all.tokens
+      && conflict.all.usd == reference.all.usd, "retimed cumulative copy blocks speculative billing")
+    try check(conflict == run(peer, branch, parent), "conflicting source order independent")
+    copy.t = now + 1
+    try check(run(parent, branch, log("peer", [copy])).foreignTokens == ok.foreignTokens,
+      "future snapshot cannot veto recovery")
+    let independent = run(parent, log("independent", [token(2,"independent",100,100)]))
+    try check(independent.all.tokens == 200 && independent.gaps == 0, "equal independent usage is not replay")
+    let middle = log("middle", [token(1,"middle",40,40)], "source")
+    let leaf = log("leaf", [branch.events[0], first], "middle")
+    let distant = run(parent, middle, leaf)
+    try check(distant.retained == 1 && distant.confirmed == 0 && distant.groups["leaf"]?.tokens == first.last?.n,
+      "distant vector alone cannot clear retained warning")
     var wrong = parent; wrong.events[0].total = u(100,1)
     try check(run(wrong,branch).foreignTokens == 0,"cache mismatch")
     wrong = parent; wrong.events[0].t = day+2
