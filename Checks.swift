@@ -1,0 +1,686 @@
+import Foundation
+
+func scratch() throws -> URL {
+  let u = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent(
+    UUID().uuidString)
+  try fm.createDirectory(
+    at: u, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+  let resolved = u.resolvingSymlinksInPath()
+  if resolved.path.hasPrefix("/var/") { return URL(fileURLWithPath: "/private" + resolved.path) }
+  return resolved
+}
+// Disjoint forward windows. Do not interpolate quota at unobserved times.
+func backtest(_ logs: [Log], _ now: Double) {
+  let series = Set(logs.flatMap { $0.events.flatMap { $0.samples } }).filter {
+    $0.t <= now && $0.slot == "primary"
+  }.sorted { $0.t < $1.t }
+  var intervals = [Span]()
+  for log in logs {
+    var starts = [String: Double]()
+    for e in log.events where !e.turn.isEmpty {
+      if e.kind == "task_started" { starts[e.turn] = e.t }
+      if ["task_complete", "turn_aborted"].contains(e.kind),
+        let t = starts.removeValue(forKey: e.turn)
+      {
+        intervals.append(Span(t, e.t))
+      }
+    }
+  }
+  let active = union(intervals, 0, now)
+  var begin = 0
+  var errors = [Double]()
+  var eligible = 0
+  for j in series.indices where j > begin {
+    let x = series[begin]
+    let y = series[j]
+    let prior = series[j - 1]
+    if x.pool != y.pool || x.reset != y.reset || x.minutes != y.minutes || y.used < prior.used {
+      begin = j
+      continue
+    }
+    let seconds = duration(
+      active.lazy.filter { $0.b > x.t && $0.a < y.t }.map { Span(max(x.t, $0.a), min(y.t, $0.b)) })
+    if seconds < 1800 { continue }
+    defer { begin = j }
+    if seconds > 1860 { continue }
+    eligible += 1
+    let past = Array(series[...begin].reversed().prefix(while: { $0.t >= x.t - 86400 }).reversed())
+    if let rate = predict(past, active.filter { $0.b >= x.t - 86400 && $0.a < x.t }, x.t).first?
+      .rate
+    {
+      errors.append(abs(rate * seconds / 3600 - (y.used - x.used)))
+    }
+  }
+  errors.sort()
+  let n = errors.count
+  print(
+    "backtest eligible", eligible, "predicted", n, "median absolute pp",
+    n == 0 ? "NA" : String(format: "%.3f", (errors[(n - 1) / 2] + errors[n / 2]) / 2))
+}
+var probe = [String: Int]()
+func audit() throws {
+  let tmp = try scratch()
+  defer { try? fm.removeItem(at: tmp) }
+  let db = tmp.appendingPathComponent("audit.sqlite").path
+  let now = Date().timeIntervalSince1970
+  func pass(_ path: String, _ name: String) throws -> Report {
+    let start = ProcessInfo.processInfo.systemUptime
+    let idx = try Index(path)
+    let logs = try idx.scan(home)
+    let r = compute(logs, now)
+    guard !logs.isEmpty, idx.errors == 0 else { throw Failure.read }
+    print(
+      name, "files", logs.count, "fork", logs.filter { !$0.fork.isEmpty }.count, "children",
+      logs.filter { !$0.parent.isEmpty }.count, "readBytes", idx.bytes, "seconds",
+      String(format: "%.3f", ProcessInfo.processInfo.systemUptime - start), "events", r.events,
+      "replay", r.replayed, "duplicate", r.duplicate, "flat", r.zero, "gaps", r.gaps, "bad", r.bad,
+      "cycles", r.forecasts.count)
+    if name == "cold" {
+      for (name, list) in Dictionary(grouping: r.issues, by: { $0.reason }).sorted(by: {
+        $0.key < $1.key
+      }) {
+        print(
+          name, list.count, "today",
+          list.filter { ($0.time ?? 0) >= r.day && ($0.time ?? 0) <= now }.count, "undated",
+          list.filter { $0.time == nil }.count)
+      }
+      print(
+        "confirmed", r.confirmed, "confirmedToday", r.confirmedToday, "confirmedTokensToday",
+        r.confirmedTokensToday, "retainedToday", r.recoveredToday, "foreignMeta",
+        logs.reduce(0) { $0 + $1.foreignMeta })
+      let lookup = Dictionary(grouping: logs, by: { $0.id })
+      var buckets = [String: Int]()
+      for l in logs {
+        let category = !l.parent.isEmpty ? "child" : !l.fork.isEmpty ? "branch" : "main"
+        func bump(_ k: String) { buckets[category + "." + k, default: 0] += 1 }
+        bump("count")
+        if !l.origin {
+          bump("unknownOrigin")
+          if l.foreignMeta > 0 { bump("foreignOnly") }
+          if let e = l.events.first(where: { $0.total != nil }), e.total == e.last {
+            bump("unknownBalanced")
+          }
+        }
+        if let e = l.events.first(where: { $0.total != nil }), let v = e.last, !v.valid {
+          bump(v.i + v.o != v.n ? "ioMismatch" : "cacheMismatch")
+          if e.t >= r.day { bump("invalidToday") }
+        }
+        if !l.fork.isEmpty && !l.parent.isEmpty {
+          bump(l.parent == l.fork ? "sameLinks" : "differentLinks")
+        }
+        let link = l.parent.isEmpty ? l.fork : l.parent
+        guard !link.isEmpty else { continue }
+        guard let parent = lookup[link]?.first else {
+          bump("orphan")
+          continue
+        }
+        var visited = Set<String>()
+        var root = l.id
+        while let p = lookup[root]?.first, !p.parent.isEmpty, visited.insert(root).inserted {
+          root = p.parent
+        }
+        if visited.contains(root) { bump("cycle") }
+        if visited.count > 1 { bump("nested") }
+        if r.groups[root] != nil { bump("rootPresent") }
+        if r.rows.contains(l.id) { bump("visible") }
+        let turns = Set(parent.events.map { $0.turn }.filter { !$0.isEmpty })
+        let shared = l.events.filter { turns.contains($0.turn) }
+        if !shared.isEmpty { bump("sharedTurns") }
+        if shared.contains(where: { $0.total != nil }) { bump("sharedUsage") }
+        if l.events.contains(where: { $0.total != nil && $0.t >= r.day }) { bump("todayUsage") }
+        if let first = l.events.first(where: { $0.total != nil }), let total = first.total,
+          let last = first.last, total.n > last.n
+        {
+          bump("excess")
+          if parent.events.contains(where: { e in
+            e.t <= first.t && e.total.map { total.diff($0) == last } == true
+          }) {
+            bump("parentVectorMatch")
+            if first.t >= r.day { bump("matchToday") }
+          }
+          if l.events.contains(where: {
+            $0.kind == "task_started" && $0.turn == first.turn && $0.t <= first.t
+          }) {
+            bump("started")
+          }
+        }
+      }
+      for k in buckets.keys.sorted() { print(k, buckets[k]!) }
+      print(
+        probe, "validSplitCount",
+        logs.reduce(0) { $0 + $1.events.filter { $0.total?.valid == true }.count })
+      backtest(logs, now)
+      let ids = Set(logs.map { $0.id })
+      let forks = logs.filter { !$0.fork.isEmpty }
+      print(
+        "linkedForks", forks.filter { ids.contains($0.fork) }.count, "missingOrigin",
+        logs.filter { !$0.origin }.count, "tokenNoTurn",
+        logs.reduce(0) { $0 + $1.events.filter { $0.total != nil && $0.turn.isEmpty }.count },
+        "allMetadata", logs.reduce(0) { $0 + $1.events.count })
+    }
+    return r
+  }
+  let a = try pass(db, "cold")
+  let b = try pass(db, "restart")
+  let c = try pass(":memory:", "full")
+  print(
+    "equal groups", a.groups == b.groups && b.groups == c.groups, "totals",
+    a.all == b.all && b.all == c.all, "quota",
+    a.forecasts == b.forecasts && b.forecasts == c.forecasts)
+  guard a == b, b == c else { throw Failure.changed }
+  print("PASS aggregate-only")
+}
+func tests() throws {
+  var count = 0
+  func check(_ yes: Bool, _ label: String) throws {
+    guard yes else {
+      print("FAIL", label)
+      throw Failure.check
+    }
+    count += 1
+  }
+  let day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: priceStart + 86400 * 2))
+    .timeIntervalSince1970
+  let now = day + 15 * 3600
+  func u(_ n: Int, _ c: Int = 0, _ o: Int = 0) -> Usage {
+    Usage(["total_tokens": n + o, "input_tokens": n, "cached_input_tokens": c, "output_tokens": o])!
+  }
+  func token(_ t: Double, _ turn: String, _ n: Int, _ delta: Int, _ eid: String = "") -> Event {
+    Event(
+      t: day + t, kind: "token_count", turn: turn, model: "gpt-6.3-astra", eid: eid, total: u(n),
+      last: u(delta))
+  }
+  func log(_ id: String, _ es: [Event], _ fork: String = "", _ parent: String = "") -> Log {
+    Log(id: id, fork: fork, parent: parent, events: es, origin: true)
+  }
+  func run(_ logs: Log...) -> Report { compute(logs, now) }
+  do {
+    for suffix in ["1200 secs ", "1200secs", "1200secs  ", "1200\tsecs \t\r"] {
+      var reader = SleepReader()
+      reader.parse("2026-12-23 00:00:00 +0800 Sleep    Entering Sleep state  " + suffix)
+      try check(!reader.invalid && reader.spans == [Span(priceStart, priceStart + 1200)], "pmset duration whitespace")
+    }
+    let fixtureStart = simple.date(from: "2026-12-23T03:00:00+08:00")!.timeIntervalSince1970
+    for tail in ["1200 secs ", "1200secs \t"] {
+      var reader = SleepReader()
+      let padding = String(repeating: " ", count: 15) + "\t"
+      reader.parse("2026-12-23 03:00:00 +0800 Sleep\(padding)Entering Sleep state ... \(tail)")
+      try check(!reader.invalid && reader.spans == [Span(fixtureStart, fixtureStart + 1200)], "padded pmset row with units")
+    }
+    var empty = SleepReader(), emptyLedger = SleepLedger()
+    empty.earliest = now - 172800
+    let fallback = emptyLedger.snapshot(now) { empty }
+    try check(fallback.spans.isEmpty && fallback.estimated, "empty history must be estimated")
+    var parser = SleepReader()
+    parser.parse("2026-12-23 00:00:00 +0800 Sleep   Entering Sleep state  40 secs")
+    parser.parse("2026-12-23 00:00:40 +0800 DarkWake Maintenance 10 secs")
+    parser.parse("2026-12-23 00:00:41 +0800 Wake Requests Sleep 10 secs")
+    parser.parse("2026-12-23 00:00:50 +0800 Sleep Entering Sleep state 10secs")
+    try check(parser.spans == [Span(priceStart,priceStart+40), Span(priceStart+50,priceStart+60)], "sleep only, maintenance excluded")
+    parser.parse("2026-12-23 00:02:00 +0800 Sleep Entering Sleep state unknown")
+    try check(parser.invalid && parser.spans.count == 2, "no inferred sleep duration")
+    func task(_ id: String, _ start: Double, _ end: Double) -> Log {
+      log(id,[Event(t: day+start, kind: "task_started", turn: id),token(40,id,99,99),Event(t: day+end, kind: "task_complete", turn:id)])
+    }
+    let pair = [task("a", -100,100), task("b",20,200)]
+    let sleep = SleepWindow(spans:[Span(day-50,day+50), Span(day+40,day+60),Span(day+150,day+300)])
+    let result = compute(pair,now,sleep:sleep)
+    try check(result.all.time == 90 && result.sleepRemoved == 110 && result.sum == 130, "parallel midnight intersect once")
+    try check(result.groups["a"]?.time == 40 && result.groups["b"]?.time == 90 && result.all.tokens == 198,"sleep keeps tokens and trims groups")
+    var ledger = SleepLedger(), reads = 0
+    let denied = ledger.snapshot(now) { reads += 1; return nil }
+    let estimate = compute(pair,now,sleep:denied)
+    try check(estimate.all.estimated && estimate.all.time == 200 && estimate.all.tokens == 198,"permission fallback")
+    ledger.live = [Span(day,day+50)]
+    let live = ledger.snapshot(now+1) { reads += 1; return nil }
+    try check(live.estimated && reads == 1 && compute(pair,now,sleep:live).all.time == 150,"live pair and throttle")
+    var fresh = SleepReader(); fresh.earliest = day-86400; fresh.spans = [Span(day,day+20),Span(day+30,day+50)]
+    let exact = ledger.snapshot(now+301) { fresh }
+    try check(!exact.estimated && duration(exact.spans) == 40,"history replaces broad notification")
+    var qlog = task("q", 0, 3600)
+    qlog.events[1].samples = [0,1800,3600].map { s in Sample(t: day+Double(s), pool:"p",slot:"primary",minutes:300,reset:now,used:Double(s)/900) }
+    let q = compute([qlog], day+3600,sleep:SleepWindow(spans:[Span(day+600,day+1500)])).forecasts.first
+    try check(q?.active == 2700 && q?.seconds == 64800,"forecast active only")
+  }
+  do {
+    let parent = log("source",[token(1,"old",100,100)])
+    var branch = Log(id:"new")
+    branch.line(Data(#"{"timestamp":"2026-12-23T00:00:00+08:00","type":"session_meta","payload":{"id":"source"}}"#.utf8),expected:"new")
+    let first = Event(t:day+3,kind:"token_count",turn:"fresh",model:"gpt-6.3-astra",eid:"unique",total:u(10100,8000,500),last:u(10000,8000,500))
+    branch.events = [Event(t:day+2,kind:"task_started",turn:"fresh"),first,first]
+    let ok = run(parent,branch)
+    try check(ok.foreignTokens == 10500 && ok.foreignUSD == Decimal(39200)/1000000 && ok.all.tokens == 10600 && ok.duplicate == 1,"proven foreign only once")
+    try check(run(branch).skipped == 1 && compute([parent,branch],day+2).foreignTokens == 0,"absent source or future")
+    var wrong = parent; wrong.events[0].total = u(100,1)
+    try check(run(wrong,branch).foreignTokens == 0,"cache mismatch")
+    wrong = parent; wrong.events[0].t = day+2
+    try check(run(wrong,branch).foreignTokens == 0,"late source")
+    wrong = parent; wrong.events[0].turn = "fresh"
+    try check(run(wrong,branch).foreignTokens == 0,"inherited turn")
+    wrong = parent; wrong.events[0].eid = "unique"
+    try check(run(wrong,branch).foreignTokens == 0,"shared event")
+    var missing = branch; missing.events.removeFirst()
+    try check(run(parent,missing).foreignTokens == 0,"no independent start")
+    missing = branch; missing.foreignMeta = 2
+    try check(run(parent,missing).foreignTokens == 0,"ambiguous origin")
+    missing = branch; missing.origin = true
+    let retained = run(parent,missing)
+    try check(retained.retained == 1 && retained.recoveredToday == 10500 && retained.foreignTokens == 0 && retained.all.tokens == 10600,"retained not added twice")
+  }
+  let a = token(1, "x", 100, 100)
+  let b = token(2, "y", 130, 30)
+  let p = log("P", [a])
+  let fork = log("F", [a, b], "P")
+  try check(run(p, fork).all.tokens == 130 && run(fork, p).groups["F"]?.tokens == 30, "branch")
+  try check(run(p, log("B", [a])).all.tokens == 200, "independent")
+  try check(
+    run(log("P", [a, token(2, "x", 100, 100), token(3, "x", 145, 45)])).all.tokens == 145, "flat")
+  let delayedReplay = run(p, log("F", [a, b, a, token(4, "z", 150, 20)], "P"))
+  try check(
+    delayedReplay.all.tokens == 150 && delayedReplay.groups["F"]?.tokens == 50,
+    "late replay cannot rewind baseline")
+  let unknownStart = run(log("U", [token(2, "y", 130, 30), token(3, "y", 150, 20)]))
+  try check(unknownStart.gaps == 1 && unknownStart.all.tokens == 20, "uncertain first only")
+  let child = log("C", [a, b], "", "P")
+  try check(run(p, child).all.tokens == 130 && run(p, child).rows == ["P"], "child replay")
+  try check(
+    run(
+      log("P", [token(2, "z", 30, 30, "shared")]),
+      log("C", [token(3, "u", 30, 30, "shared")], "", "P")
+    ).all.tokens == 30, "shared request")
+  let six = (0..<6).map { log("M\($0)", [token(Double($0), "v", 100, 100)]) }
+  let many = compute(
+    six + [
+      log("c1", [token(7, "k", 20, 20)], "", "M0"), log("c2", [token(8, "l", 10, 10)], "", "M0"),
+    ], now)
+  try check(many.rows == ["M0", "M5", "M4", "M3"] && many.all.tokens == 630, "four rows")
+  func task(_ id: String, _ x: Double, _ y: Double, _ end: String = "task_complete") -> Log {
+    log(
+      id,
+      [Event(t: day + x, kind: "task_started", turn: id), Event(t: day + y, kind: end, turn: id)])
+  }
+  let parallel = run(task("A", 32400, 39600), task("B", 36000, 43200))
+  try check(parallel.sum == 14400 && parallel.all.time == 10800, "parallel")
+  try check(run(task("A", -300, 600, "turn_aborted")).all.time == 600, "midnight")
+  try check(run(log("P", [token(-1, "x", 100, 100), b])).all.tokens == 30, "baseline")
+  try check(run(task("A", 0, 700, "agent_message")).all.time == 0, "idle")
+  try check(run(task("A", 53800, 53950, "agent_message")).groups["A"]?.running == true, "live")
+  try check(
+    run(log("P", [a, token(3, "x", 12, 10), token(4, "x", 32, 20)])).all.tokens == 120, "rollback")
+  var broken = a
+  broken.total?.i = 99
+  try check(run(log("P", [broken])).all.unknown == 100, "unbalanced")
+  let m = "gpt-6.3-astra"
+  let usd = cost(u(100000, 80000, 10000), m, now)!
+  try check(usd == Decimal(592) / 1000 && money(usd * 72 / 10) == "4.26", "currency")
+  try check(cost(u(272000), m, now) == Decimal(2176) / 1000, "short inclusive")
+  try check(cost(u(272001), m, now) == Decimal(4_352_016) / 1_000_000, "long entire input")
+  try check(
+    cost(u(272000, 100000, 1000), m, now) == Decimal(1456) / 1000, "output excluded from threshold")
+  try check(
+    cost(u(272001, 100000, 1000), m, now) == Decimal(2_892_016) / 1_000_000,
+    "cache included, entire long request")
+  try check(cost(u(272001, 272001), m, now) == Decimal(2_176_008) / 10_000_000, "all cached long")
+  try check(
+    cost(u(272001), "gpt-6.3", now) == nil && cost(u(5), "other", now) == nil
+      && cost(u(5), m, priceStart - 1) == nil, "model and date scope")
+  let boundary = token(10, "first", 272000, 272000)
+  let above = token(11, "second", 544001, 272001)
+  let mixed = run(log("tier", [boundary, above]))
+  try check(
+    mixed.all.usd == Decimal(6_528_016) / 1_000_000 && mixed.all.priced == 544001,
+    "per request not cumulative")
+  var unclear = token(12, "aggregate", 844001, 100000)
+  let partial = run(log("tier", [boundary, above, unclear])).all
+  try check(
+    partial.tokens == 844001 && partial.priced == 544001 && partial.usd == mixed.all.usd
+      && partial.missing.contains("请求边界未知"), "ambiguous delta unpriced")
+  unclear.last = nil
+  let missingLast = run(log("tier", [boundary, above, unclear])).all
+  try check(missingLast == partial, "no request vector unpriced")
+  let qs = [30.5, 30.5, 38].enumerated().map {
+    Sample(
+      t: now - 5400 + Double($0.offset) * 2700, pool: "a", slot: "primary", minutes: 10080,
+      reset: now + 90000, used: $0.element)
+  }
+  let sp = [Span(now - 5400, now)]
+  try check(predict(qs, sp, now).first?.seconds == 44640, "forecast")
+  try check(
+    predict(qs, sp, now + 901)[0].seconds == nil && predict(qs, sp, now + 90000)[0].expired,
+    "stale reset")
+  var q = qs[2]
+  q.slot = "secondary"
+  q.used = 100
+  try check(predict(qs + [q], sp, now)[0].left == 0, "double")
+  var changed = qs
+  changed[2].reset += 100
+  try check(predict(changed, sp, now)[0].rate == nil, "new cycle")
+  try check(predict(qs, [], now)[0].seconds == nil, "remote")
+  let tmp = try scratch()
+  defer { try? fm.removeItem(at: tmp) }
+  let dir = tmp.appendingPathComponent("sessions")
+  let archive = tmp.appendingPathComponent("archived_sessions")
+  for url in [dir, archive] { try fm.createDirectory(at: url, withIntermediateDirectories: false) }
+  let file = dir.appendingPathComponent("test.jsonl")
+  let db = tmp.appendingPathComponent("db").path
+  func line(_ n: Int, _ last: Int) throws -> Data {
+    let j: J = [
+      "type": "event_msg",
+      "timestamp": simple.string(from: Date(timeIntervalSince1970: day + Double(n))),
+      "payload": [
+        "type": "token_count", "turn_id": "t",
+        "info": [
+          "total_token_usage": ["total_tokens": n], "last_token_usage": ["total_tokens": last],
+        ],
+      ],
+    ]
+    return try JSONSerialization.data(withJSONObject: j) + Data([10])
+  }
+  let meta = Data(
+    "{\"type\":\"session_meta\",\"payload\":{\"id\":\"test\",\"cwd\":\"PRIVATE_CANARY\"}}\n".utf8)
+  let first = try line(100, 100)
+  let second = try line(145, 45)
+  try (meta + first + second.dropLast()).write(to: file)
+  let idx = try Index(db)
+  func read(_ index: Index) throws -> Report { compute(try index.scan(tmp), now) }
+  try check(try read(idx).all.tokens == 100, "half")
+  let h = try FileHandle(forWritingTo: file)
+  try h.seekToEnd()
+  try h.write(contentsOf: Data([10]))
+  try h.close()
+  let incremental = try read(idx)
+  let full = try read(Index())
+  try check(
+    incremental == full && full.all.tokens == 145 && idx.bytes == second.count, "incremental")
+  let restarted = try Index(db)
+  try check(try read(restarted) == full && restarted.bytes == 0, "restart")
+  let copy = dir.appendingPathComponent("copy.jsonl")
+  try fm.copyItem(at: file, to: copy)
+  try check(try read(idx) == full, "copy")
+  try fm.moveItem(at: file, to: archive.appendingPathComponent("a.jsonl"))
+  try fm.moveItem(at: copy, to: archive.appendingPathComponent("b.jsonl"))
+  let moved = try read(idx)
+  try check(moved.rows.isEmpty && moved.all.tokens == 145, "archive")
+  for name in ["a", "b"] {
+    try (meta + first).write(to: archive.appendingPathComponent(name + ".jsonl"))
+  }
+  try check(try read(idx).all.tokens == 100, "truncate")
+  try check(
+    try Data(contentsOf: URL(fileURLWithPath: db)).range(of: Data("PRIVATE_CANARY".utf8)) == nil,
+    "privacy")
+  let noReplay = log("fork", [token(2, "new", 30, 30)], "P")
+  try check(run(p, noReplay).all.tokens == 130, "fresh fork")
+  var refresh = token(2, "x", 100, 100)
+  refresh.samples = [qs[2]]
+  let flat = run(log("F", [a, refresh]))
+  try check(flat.forecasts.first?.left == 62 && flat.groups["F"]?.latest == a.t, "quota only")
+  let nested = log("grand", [token(7, "g", 10, 10)], "", "C")
+  try check(run(p, child, nested).groups["P"]?.tokens == 140, "nested")
+  let overlap = run(task("P", 100, 300), log("C", task("C", 200, 500).events, "", "P"))
+  try check(overlap.sum == 400 && overlap.all.time == 400, "child union")
+  var rise = qs
+  rise[2].used = 10
+  try check(predict(rise, sp, now)[0].rate == nil, "quota rise")
+  var other = qs
+  other[2].pool = "b"
+  try check(predict(other, sp, now)[0].rate == nil, "pool boundary")
+  let movedURL = archive.appendingPathComponent("a.jsonl")
+  let replacement = try line(180, 180)
+  try (meta + replacement).write(to: movedURL)
+  try check(try read(idx) == read(Index()), "rewrite")
+  var fields: J = [
+    "input_tokens": 100, "cached_input_tokens": 30, "output_tokens": 10, "total_tokens": 110,
+    "cache_write_input_tokens": 0, "cache_creation_input_tokens": 0,
+  ]
+  try check(Usage(fields)?.valid == true, "explicit zero write")
+  fields["cache_write_input_tokens"] = 5
+  try check(Usage(fields)?.valid == false, "opaque write excluded")
+  fields["cache_write_input_tokens"] = NSNull()
+  try check(Usage(fields)?.valid == false, "unknown write excluded")
+  let implicit = log("branch", [token(2, "b", 130, 30)], "P")
+  let proof = run(p, implicit)
+  try check(
+    proof.all.tokens == 130 && proof.confirmed == 1 && proof.gaps == 0
+      && proof.confirmedTokensToday == 30, "parent vector proof")
+  var wrong = a
+  wrong.total?.c = 5
+  try check(run(log("P", [wrong]), implicit).confirmed == 0, "reject mismatch in cache")
+  try check(
+    run(log("P", [token(3, "x", 100, 100)]), implicit).confirmed == 0, "reject future baseline")
+  var orphan = implicit
+  orphan.origin = false
+  orphan.events.insert(Event(t: day + 1, kind: "task_started", turn: "b"), at: 0)
+  try check(
+    run(p, orphan).all.tokens == 100 && run(p, orphan).issues.first?.reason == "noOrigin",
+    "unknown origin not guessed")
+  let linked = log("worker", [a, token(4, "new", 140, 40)], "P", "P")
+  try check(run(p, linked).rows == ["P"] && run(p, linked).all.tokens == 140, "both links root")
+  var reject1 = log("Z", [])
+  var reject2 = log("Q", [])
+  reject1.reject("invalidJSON", nil)
+  reject2.reject("timestamp", nil)
+  try check(run(reject1, reject2) == run(reject2, reject1), "stable diagnostic order")
+  let titleFile = tmp.appendingPathComponent("session_index.jsonl")
+  var fake = Data()
+  for (id, value) in [
+    ("A", "before"), ("B", "privateCanary"), ("A", "privateCanary"), ("C", "   "), ("E", "hidden"),
+  ] {
+    fake.append(try JSONSerialization.data(withJSONObject: ["id": id, "thread_name": value]))
+    fake.append(10)
+  }
+  fake.append(Data("{bad\n{\"id\":\"A\"".utf8))
+  try fake.write(to: titleFile)
+  var syntheticStat = stat()
+  guard lstat(titleFile.path, &syntheticStat) == 0 else { throw Failure.check }
+  print(
+    "fixture regular", syntheticStat.st_mode & S_IFMT == S_IFREG, "links", syntheticStat.st_nlink)
+  do {
+    let h = try safeOpen(titleFile)
+    try h.close()
+  } catch {
+    print("fixture errno", errno)
+    throw error
+  }
+  let labels = readNames(tmp, ["A", "B", "C", "D", "E"])
+  try check(labels.count == 2, "title count")
+  try check(labels == ["A": "privateCanary", "B": "privateCanary"], "last valid and only four")
+  try check(
+    displayName("A", labels) != displayName("B", labels) && displayName("C", labels) == "会话 · C",
+    "disambiguation fallback")
+  try check(
+    try Data(contentsOf: URL(fileURLWithPath: db)).range(of: Data("privateCanary".utf8)) == nil,
+    "title isolated")
+  let late = try scratch()
+  defer { try? fm.removeItem(at: late) }
+  let src = late.appendingPathComponent("sessions")
+  try fm.createDirectory(at: src, withIntermediateDirectories: false)
+  let cache = late.appendingPathComponent("test.sqlite").path
+  let warm = try Index(cache)
+  func snapshot(_ i: Index) throws -> Report { compute(try i.scan(late), now) }
+  let forkHeader =
+    Data(#"{"type":"session_meta","payload":{"id":"branch","forked_from_id":"test"}}"#.utf8)
+    + Data([10])
+  let fresh = Data(
+    String(decoding: second, as: UTF8.self).replacingOccurrences(of: "\"t\"", with: "\"new\"").utf8)
+  let branchURL = src.appendingPathComponent("branch.jsonl")
+  try (forkHeader + first + fresh).write(to: branchURL)
+  let pending = try snapshot(warm)
+  try check(
+    pending.all.tokens == 0 && pending.issues.map(\.reason) == ["pendingForkParent"],
+    "late parent quarantined")
+  try (meta + first).write(to: src.appendingPathComponent("parent.jsonl"))
+  let resolved = try snapshot(warm)
+  try check(
+    resolved.gaps == 0 && resolved.replayed == 1 && resolved.groups["branch"]?.tokens == 45
+      && resolved.all.tokens == 145 && warm.bytes == meta.count + first.count,
+    "late parent rebind untouched branch")
+  try check(
+    try snapshot(Index(cache)) == resolved && snapshot(Index()) == resolved,
+    "late parent restart full")
+  let forged = String(decoding: first, as: UTF8.self)
+  func fixture(_ obj: J) throws -> Data {
+    try JSONSerialization.data(withJSONObject: obj) + Data([10])
+  }
+  let noise = src.appendingPathComponent("noise.jsonl")
+  let fakeEvent: J = [
+    "type": "event_msg",
+    "payload": [
+      "type": "user_message", "message": forged,
+      "nested": try JSONSerialization.jsonObject(with: first),
+    ],
+  ]
+  try (meta + fixture(fakeEvent)).write(to: noise)
+  try check(
+    try warm.scan(late).filter { $0.id == "test" }.map { $0.events.count }.sorted() == [0, 1]
+      && snapshot(warm) == resolved, "body is not metadata")
+  let huge = String(repeating: "x", count: 2_100_000) + forged
+  let hugeFake = try fixture([
+    "type": "event_msg", "payload": ["type": "user_message", "message": huge, "nested": fakeEvent],
+  ])
+  let hugeCompact = try fixture([
+    "type": "compacted", "payload": ["message": huge, "history": [fakeEvent]],
+  ])
+  try (hugeFake + hugeCompact).write(to: noise)
+  let inspected = try warm.scan(late).first { $0.issues.count == 2 }
+  try check(
+    inspected?.events.isEmpty == true && inspected?.bad == 0
+      && inspected?.issues.map(\.reason) == [
+        "classified.event_msg.user_message", "classified.compacted",
+      ], "oversize forged fields")
+  var actual = try JSONSerialization.jsonObject(with: first) as! J
+  actual["padding"] = huge
+  var timing = actual
+  timing["payload"] = ["type": "task_started", "turn_id": "real"]
+  try (fixture(actual) + fixture(timing)).write(to: noise)
+  let found = try warm.scan(late).first { $0.issues.count == 2 }
+  try check(
+    found?.events.map(\.kind) == ["token_count", "task_started"]
+      && found?.events.first?.total?.n == 100, "real oversized metadata")
+  print("PASS", count, "synthetic checks")
+}
+func stress() throws {
+  let tmp = try scratch()
+  defer { try? fm.removeItem(at: tmp) }
+  let dir = tmp.appendingPathComponent("sessions")
+  try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+  let db = tmp.appendingPathComponent("stress.db").path
+  let index = try Index(db)
+  let now = priceStart + 43200
+  let stamp = simple.string(from: Date(timeIntervalSince1970: now - 10))
+  var handles = [FileHandle]()
+  var times = [Double]()
+  var written = 0
+  for i in 0..<4 {
+    let url = dir.appendingPathComponent("s\(i).jsonl")
+    let header = Data("{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\(i)\"}}\n".utf8)
+    try header.write(to: url)
+    written += header.count
+    let f = try FileHandle(forWritingTo: url)
+    try f.seekToEnd()
+    handles.append(f)
+  }
+  let padding = Data(
+    (#"{"type":"response_item","payload":""# + String(repeating: "a", count: 8192) + "\"}\n").utf8)
+  let start = ProcessInfo.processInfo.systemUptime
+  for batch in 0..<100 {
+    try autoreleasepool {
+      var data = Data()
+      for n in (batch * 32 + 1)...(batch * 32 + 32) {
+        data.append(padding)
+        data.append(
+          Data(
+            "{\"timestamp\":\"\(stamp)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"turn_id\":\"t\",\"info\":{\"total_token_usage\":{\"total_tokens\":\(n)},\"last_token_usage\":{\"total_tokens\":1}}}}\n"
+              .utf8))
+      }
+      for h in handles {
+        try h.write(contentsOf: data)
+        written += data.count
+      }
+      let t = ProcessInfo.processInfo.systemUptime
+      let result = compute(try index.scan(tmp), now)
+      times.append((ProcessInfo.processInfo.systemUptime - t) * 1000)
+      guard result.all.tokens == (batch + 1) * 128, result.gaps == 0, result.bad == 0 else {
+        throw Failure.check
+      }
+    }
+  }
+  let duration = ProcessInfo.processInfo.systemUptime - start
+  for h in handles { try h.close() }
+  let final = compute(try index.scan(tmp), now)
+  guard try final == compute(Index(db).scan(tmp), now), try final == compute(Index().scan(tmp), now)
+  else { throw Failure.check }
+  print(
+    "PASS 100 batches 4 files", written, "bytes", duration, "seconds p95 ms", times.sorted()[94],
+    "max ms", times.max()!, "tokens", final.all.tokens)
+}
+#if CHECKS
+  @main struct Runner {
+    static func main() {
+      do {
+        if CommandLine.arguments.contains("--at") {
+          let args = CommandLine.arguments
+          guard args.count == 3, args[1] == "--at", let date = precise.date(from: args[2]) ?? simple.date(from: args[2]) else { throw Failure.check }
+          let t = date.timeIntervalSince1970, index = try Index()
+          let logs = try index.scan(home)
+          guard !logs.isEmpty, index.errors == 0 else { throw Failure.read }
+          var ledger = SleepLedger()
+          let window = ledger.snapshot(t)
+          print("sleepReadSegments", ledger.history?.spans.count ?? 0, "windowSegments", window.spans.count)
+          guard ledger.history?.spans.isEmpty == false || window.estimated else { throw Failure.check }
+          let before = compute(logs, t, recoverForeign: false)
+          let r = compute(logs, t, sleep: window)
+          let control = compute(logs, t)
+          guard control.all.tokens == r.all.tokens, control.all.usd == r.all.usd,
+            r.all.tokens - before.all.tokens == r.foreignTokens, r.all.usd - before.all.usd == r.foreignUSD else { throw Failure.check }
+          print("raw", control.all.time, "removed", r.sleepRemoved, "awake", r.all.time, "sum", r.sum, "sleepEstimated", r.sleepEstimated)
+          print("gaps", before.gaps, r.gaps, "retained", r.retained, r.recoveredToday, "skipped", r.skipped, "delta", r.foreignTokens, r.foreignUSD, "tokens", r.all.tokens, "usd", r.all.usd)
+          // Read-only evidence classification; never pass indirect matches to Stats.add.
+          var indirect = 0, unresolved = 0
+          for issue in r.issues where issue.reason == "firstRetainLast" && (issue.time ?? 0) >= r.day {
+            let candidates = logs.filter { l in
+              l.origin && !l.fork.isEmpty && l.events.first(where: { $0.total != nil })?.t == issue.time
+            }
+            guard candidates.count == 1, let branch = candidates.first,
+              let e = branch.events.first(where: { $0.total != nil }), let u = e.total, u.valid,
+              let v = e.last, v.valid, let start = branch.events.first(where: { $0.kind == "task_started" && $0.turn == e.turn && $0.t < e.t })
+            else { unresolved += 1; continue }
+            let linked = logs.contains { source in
+              source.id != branch.id && source.foreignMeta == 1 && source.foreignID == branch.fork &&
+                source.events.contains { x in x.t < start.t && x.total.map { $0.valid && u.diff($0) == v } == true }
+            }
+            if linked { indirect += 1 } else { unresolved += 1 }
+          }
+          print("retainedIndirect", indirect, "retainedUnresolved", unresolved)
+          var proofs = [String:Int]()
+          for l in logs where !l.origin {
+            guard let e = l.events.first(where: { $0.t <= t && $0.total != nil }), let u = e.total, u.n > 0 else { continue }
+            let why: String
+            if l.foreignMeta != 1 || l.foreignID == nil { why = "missingOrAmbiguousMeta" }
+            else if let source = logs.first(where: { $0.id == l.foreignID && $0.origin }) {
+              if let v = e.last, v.valid, u.valid, v.n > 0, u.n > v.n {
+                if let start = l.events.first(where: { $0.kind == "task_started" && $0.turn == e.turn && $0.t < e.t && !e.turn.isEmpty }) {
+                  why = source.events.contains(where: { x in x.t < start.t && x.total.map { $0.valid && u.diff($0) == v } == true }) ? "vectorAndStart" : "noPriorVector"
+                } else { why = "noNewStart" }
+              } else { why = "noValidDelta" }
+            } else { why = "noVerifiedSource" }
+            proofs[why,default:0] += 1
+          }
+          for k in proofs.keys.sorted() { print(k, proofs[k]!) }
+          for reason in ["firstRetainLast", "rollbackRetainLast", "noOrigin", "firstMismatch", "rollback", "missingTurn", "pendingForkParent"] {
+            let group = r.issues.filter { $0.reason == reason }
+            if !group.isEmpty { print(reason, group.count, "today", group.filter { ($0.time ?? 0) >= r.day }.count) }
+          }
+        } else if CommandLine.arguments.contains("--stress") {
+          try stress()
+        } else if CommandLine.arguments.contains("--audit") {
+          try audit()
+        } else {
+          try tests()
+        }
+      } catch {
+        print("FAILED", error as? Failure ?? Failure.check)
+        exit(1)
+      }
+    }
+  }
+#endif

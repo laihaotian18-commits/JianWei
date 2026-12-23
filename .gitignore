@@ -1,0 +1,17 @@
+# Public source allowlist
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/App.swift
+!/Checks.swift
+!/Core.swift
+!/Index.swift
+!/LayoutChecks.swift
+!/Mountain.swift
+!/Panel.swift
+!/Sleep.swift
+!/WatchChecks.swift
+!/Info.plist
+!/measure.py
+!/build.sh

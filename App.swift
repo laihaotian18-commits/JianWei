@@ -1,0 +1,382 @@
+import CoreServices
+import SwiftUI
+
+func selfSample() -> (Double, Double, Double) {
+  var ru = rusage()
+  guard getrusage(RUSAGE_SELF, &ru) == 0 else { exit(5) }
+  var info = mach_task_basic_info()
+  var n = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / 4)
+  let capacity = Int(n)
+  let code = withUnsafeMutablePointer(to: &info) { p in
+    p.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+      task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &n)
+    }
+  }
+  guard code == KERN_SUCCESS else { exit(6) }
+  return (
+    Double(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) + Double(
+      ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6, Double(info.resident_size) / 1_048_576,
+    Double(ru.ru_maxrss) / 1_048_576
+  )
+}
+final class Steady {
+  let start = ProcessInfo.processInfo.systemUptime, base = selfSample()
+  var samples = [Double]()
+  func tick() {
+    let s = selfSample()
+    samples.append(s.1)
+    let d = ProcessInfo.processInfo.systemUptime - start
+    if d >= 600 || samples.count % 12 == 1 {
+      print(
+        "seconds", d, "samples", samples.count, "cpu_pct", 100 * (s.0 - base.0) / d,
+        "RSS_MiB mean max end", samples.reduce(0, +) / Double(samples.count), samples.max()!, s.1)
+      fflush(stdout)
+      if d >= 600 { exit(0) }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.tick() }
+  }
+}
+func measureClosed() {
+  print("startup_peak_MiB", selfSample().2)
+  DispatchQueue.main.asyncAfter(deadline: .now() + 15) { Steady().tick() }
+}
+final class Store: ObservableObject {
+  @Published var report: Report?
+  @Published var message = "正在读取本地记录"
+  var resize: (() -> Void)?
+  @Published var detail = "" {
+    didSet { if oldValue.hasPrefix("row:") != detail.hasPrefix("row:") { resize?() } }
+  }
+  @Published var draft = ""
+  @Published var timeline = false
+  @Published private(set) var visibleNames = [String: String]()
+  private var titleRequest: Task<Void, Never>?
+  func clearNames() {
+    titleRequest?.cancel()
+    titleRequest = nil
+    visibleNames = [:]
+  }
+  func showNames() {
+    titleRequest?.cancel()
+    guard let ids = report?.rows, !ids.isEmpty else {
+      clearNames()
+      return
+    }
+    visibleNames = visibleNames.filter { ids.contains($0.key) }
+    titleRequest = Task { @MainActor [weak self] in
+      let result = await Task.detached(priority: .utility) { readNames(home, ids) }.value
+      guard !Task.isCancelled, self?.report?.rows == ids else { return }
+      self?.visibleNames = result
+    }
+  }
+  let source: URL
+  init(source: URL = home, cache: Index? = nil) {
+    self.source = source
+    self.index = cache
+  }
+  #if WATCHCHECK
+    var scanned = 0
+  #endif
+  private let worker = DispatchQueue(label: "local.qike.index", qos: .utility)
+  private var index: Index?, busy = false, again = false
+  private var sleepLedger = SleepLedger()
+  func wake(_ start: Double?, _ end: Double) {
+    if let start, start < end {
+      worker.async { self.sleepLedger.live.append(Span(start, end)) }
+    }
+    refresh(force: true)
+  }
+  var changed: (() -> Void)?
+  @Published var checked: Double = 0
+  var lastWrite = ProcessInfo.processInfo.systemUptime, forceAgain = false
+  func refresh(force: Bool = false) {
+    if busy {
+      forceAgain = forceAgain || force
+      again = true
+      return
+    }
+    busy = true
+    worker.async { [self] in
+      autoreleasepool {
+        do {
+          if index == nil {
+            let dir = try fm.url(
+              for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
+              create: true
+            ).appendingPathComponent("local.qike.skyline")
+            try fm.createDirectory(
+              at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard (try dir.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true
+            else { throw Failure.storage }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            index = try Index(dir.appendingPathComponent("metadata-v2.4.sqlite").path)
+          }
+          let index = self.index!
+          let diff = try index.poll(source)
+          if diff == nil && !force {
+            DispatchQueue.main.async { self.finish() }
+            return
+          }
+          let files = diff ?? index.files.keys.sorted().compactMap { index.files[$0] }
+          let wrote = index.bytes > 0
+          #if WATCHCHECK
+            scanned += index.bytes
+          #endif
+          let now = Date().timeIntervalSince1970
+          #if WATCHCHECK
+            let window = sleepLedger.snapshot(now, load: { nil })
+          #else
+            let window = sleepLedger.snapshot(now)
+          #endif
+          let snapshot = files.isEmpty ? nil : compute(files, now, sleep: window)
+          let note = files.isEmpty ? "还没有找到 Codex 记录" : index.errors > 0 ? "部分记录无法读取" : ""
+          DispatchQueue.main.async {
+            if wrote { self.lastWrite = ProcessInfo.processInfo.systemUptime }
+            self.end(snapshot, note)
+          }
+        } catch {
+          let text = (error as? Failure) == Failure.read ? "无法读取记录目录" : "本地索引不可用"
+          DispatchQueue.main.async { self.end(nil, text) }
+        }
+      }
+    }
+  }
+  func end(_ snapshot: Report?, _ text: String) {
+    message = text
+    if detail.hasPrefix("row:"), snapshot?.rows.contains(String(detail.dropFirst(4))) != true {
+      detail = ""
+    }
+    report = snapshot
+    changed?()
+    finish(success: text.isEmpty)
+  }
+  func finish(success: Bool = true) {
+    if success { checked = Date().timeIntervalSince1970 }
+    busy = false
+    if again {
+      again = false
+      let f = forceAgain
+      forceAgain = false
+      refresh(force: f)
+    }
+  }
+}
+final class Watch {
+  var stream: FSEventStreamRef?, fallback: DispatchSourceTimer?
+  var visible = false { didSet { schedule() } }
+  var activity: NSObjectProtocol?
+  var events = 0, ticks = 0
+  #if WATCHCHECK
+    var suppressEventRefresh = false
+  #endif
+  func event() {
+    events += 1
+    #if WATCHCHECK
+      if suppressEventRefresh { return }
+    #endif
+    store.refresh()
+  }
+  func schedule() {
+    fallback?.cancel()
+    if visible && activity == nil {
+      activity = ProcessInfo.processInfo.beginActivity(
+        options: .userInitiatedAllowingIdleSystemSleep, reason: "见微面板可见")
+    }
+    if !visible, let a = activity {
+      ProcessInfo.processInfo.endActivity(a)
+      activity = nil
+    }
+    let idle = ProcessInfo.processInfo.systemUptime - store.lastWrite
+    let delay = visible ? 2 : stream == nil || idle < 60 ? 5 : idle < 300 ? 10 : 20
+    let t = DispatchSource.makeTimerSource(queue: .main)
+    t.schedule(deadline: .now() + Double(delay), leeway: .milliseconds(80))
+    t.setEventHandler { [weak self] in
+      guard let self else { return }
+      self.ticks += 1
+      self.store.refresh()
+      self.schedule()
+    }
+    fallback = t
+    t.resume()
+  }
+  let store: Store
+  init(_ store: Store) { self.store = store }
+  func start(launch: (FSEventStreamRef) -> Bool = { FSEventStreamStart($0) }) {
+    stop()
+    var context = FSEventStreamContext(
+      version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil,
+      copyDescription: nil)
+    let paths = ["sessions", "archived_sessions"].map {
+      store.source.appendingPathComponent($0).path
+    }
+    if let s = FSEventStreamCreate(
+      nil,
+      { _, info, _, _, _, _ in
+        if let info { Unmanaged<Watch>.fromOpaque(info).takeUnretainedValue().event() }
+      }, &context, paths as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1,
+      FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents))
+    {
+      FSEventStreamSetDispatchQueue(s, .main)
+      if launch(s) {
+        stream = s
+        schedule()
+        return
+      }
+      FSEventStreamInvalidate(s)
+      FSEventStreamRelease(s)
+    }
+    schedule()
+  }
+  func stop() {
+    if let a = activity {
+      ProcessInfo.processInfo.endActivity(a)
+      activity = nil
+    }
+    fallback?.cancel()
+    fallback = nil
+    if let s = stream {
+      FSEventStreamStop(s)
+      FSEventStreamInvalidate(s)
+      FSEventStreamRelease(s)
+      stream = nil
+    }
+  }
+}
+#if !WATCHCHECK
+  @main final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    static func main() {
+      let ns = NSApplication.shared
+      let delegate = App()
+      ns.setActivationPolicy(.accessory)
+      ns.delegate = delegate
+      withExtendedLifetime(delegate) { ns.run() }
+    }
+    let store = Store(), pop = NSPopover(),
+      item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    lazy var watch = Watch(store)
+    var timer: Timer?, expiry: Timer?, monitor: Any?
+    let smoke = CommandLine.arguments.contains("--smoke")
+    func applicationDidFinishLaunching(_ notification: Notification) {
+      let button = item.button!
+      button.image = NSImage(systemSymbolName: "mountain.2", accessibilityDescription: "见微")
+      button.imagePosition = .imageLeading
+      button.title = " —"
+      button.target = self
+      button.action = #selector(click)
+      button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+      pop.behavior = .transient
+      pop.delegate = self
+      if smoke { pop.contentViewController = NSHostingController(rootView: Panel(store: store)) }
+      monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+        guard let self = self, self.pop.isShown, e.keyCode == 53 else { return e }
+        if self.store.detail.isEmpty { self.pop.close() } else { self.store.detail = "" }
+        return nil
+      }
+      store.resize = { [weak self] in
+        guard let self, self.pop.isShown else { return }
+        self.pop.contentSize = NSSize(width: 454, height: self.heightLimit())
+      }
+      store.changed = { [weak self] in self?.update() }
+      let nc = NotificationCenter.default
+      for event in [
+        Notification.Name.NSCalendarDayChanged, Notification.Name.NSSystemTimeZoneDidChange,
+        Notification.Name.NSSystemClockDidChange,
+      ] { nc.addObserver(self, selector: #selector(reload), name: event, object: nil) }
+      NSWorkspace.shared.notificationCenter.addObserver(
+        self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
+      NSWorkspace.shared.notificationCenter.addObserver(
+        self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
+      watch.start()
+      reload()
+    }
+    private var sleepStart: Double?
+    @objc func sleeping() { sleepStart = Date().timeIntervalSince1970 }
+    @objc func waking() {
+      store.wake(sleepStart, Date().timeIntervalSince1970)
+      sleepStart = nil
+    }
+    @objc func reload() { store.refresh(force: true) }
+    var measured = false
+    func update() {
+      if pop.isShown { store.showNames() }
+      if !measured {
+        measured = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+          malloc_zone_pressure_relief(nil, 0)
+          if CommandLine.arguments.contains("--measure") {
+            guard self.store.report != nil else { exit(2) }
+            measureClosed()
+            print("READY")
+            fflush(stdout)
+          }
+        }
+      }
+      expiry?.invalidate()
+      let f = store.report?.forecasts.first
+      item.button?.title =
+        " " + (f.flatMap { $0.stale || $0.expired ? nil : percent($0.left) } ?? "—")
+      let now = Date().timeIntervalSince1970
+      if let t = store.report?.forecasts.flatMap({ [$0.q.reset, $0.q.t + 901] }).filter({ $0 > now }
+      )
+      .min() {
+        expiry = Timer.scheduledTimer(withTimeInterval: t - now + 0.1, repeats: false) {
+          [weak self] _ in self?.reload()
+        }
+      }
+      if smoke {
+        let height = heightLimit()
+        pop.contentSize = NSSize(width: 454, height: height)
+        let view = pop.contentViewController!.view
+        view.frame = NSRect(x: 0, y: 0, width: 454, height: height)
+        view.layoutSubtreeIfNeeded()
+        guard view.fittingSize.width >= 454, store.report != nil else { exit(2) }
+        print("PASS native hosting, index and status item")
+        exit(0)
+      }
+    }
+    func heightLimit() -> CGFloat {
+      min(
+        store.detail.hasPrefix("row:") ? 874 : 708,
+        (item.button?.window?.screen?.visibleFrame.height ?? 800) * 0.94)
+    }
+    @objc func click() {
+      guard let b = item.button else { return }
+      if NSApp.currentEvent?.type == .rightMouseUp {
+        pop.close()
+        let menu = NSMenu()
+        for (label, act) in [
+          ("统计说明", #selector(help)), ("汇率设置", #selector(settings)), ("退出见微", #selector(quit)),
+        ] { menu.addItem(withTitle: label, action: act, keyEquivalent: "").target = self }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height), in: b)
+      } else if pop.isShown {
+        pop.close()
+      } else {
+        show("")
+      }
+    }
+    @objc func quit() { NSApp.terminate(nil) }
+    @objc func help() { show("help") }
+    @objc func settings() { show("money") }
+    func show(_ d: String) {
+      guard let b = item.button else { return }
+      if CommandLine.arguments.contains("--measure") { exit(3) }
+      pop.contentViewController = NSHostingController(rootView: Panel(store: store))
+      store.detail = d
+      store.showNames()
+      pop.contentSize = NSSize(width: 454, height: heightLimit())
+      pop.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+      pop.contentViewController?.view.window?.makeKey()
+      reload()
+      watch.visible = true
+    }
+    func popoverDidClose(_ notification: Notification) {
+      watch.visible = false
+      store.detail = ""
+      store.clearNames()
+      pop.contentViewController = nil
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+      watch.stop()
+    }
+  }
+#endif

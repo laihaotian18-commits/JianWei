@@ -1,0 +1,385 @@
+import Foundation
+
+struct Span: Equatable {
+  var a, b: Double
+  init(_ x: Double, _ y: Double) {
+    a = x
+    b = y
+  }
+}
+func union(_ spans: [Span], _ start: Double, _ end: Double) -> [Span] {
+  var result = [Span]()
+  for s in spans.sorted(by: { $0.a < $1.a }) {
+    let a = max(start, s.a)
+    let b = min(end, s.b)
+    guard b > a else { continue }
+    if let l = result.last, l.b >= a {
+      result[result.count - 1].b = max(l.b, b)
+    } else {
+      result.append(Span(a, b))
+    }
+  }
+  return result
+}
+func duration(_ spans: [Span]) -> Double { spans.reduce(0) { $0 + $1.b - $1.a } }
+struct Rate { let input, cache, output: Decimal }
+let shortRate = Rate(input: 8, cache: Decimal(4) / 10, output: 40)
+let longRate = Rate(input: 16, cache: Decimal(8) / 10, output: 60)
+// Standard API equivalent, 2026-12-23. Input already includes cache reads.
+func cost(_ u: Usage, _ model: String, _ t: Double) -> Decimal? {
+  guard u.valid, model == "gpt-6.3-astra", t >= priceStart else { return nil }
+  let r = u.i > 272_000 ? longRate : shortRate
+  let input = Decimal(u.i - u.c) * r.input
+  let cache = Decimal(u.c) * r.cache
+  let output = Decimal(u.o) * r.output
+  return (input + cache + output) / 1_000_000
+}
+let priceStart = simple.date(from: "2026-12-23T00:00:00+08:00")!.timeIntervalSince1970
+func money(_ n: Decimal) -> String {
+  if n > 0 && n < Decimal(1) / 100 { return "<0.01" }
+  var v = n
+  var r = Decimal()
+  NSDecimalRound(&r, &v, 2, .plain)
+  return String(format: "%.2f", NSDecimalNumber(decimal: r).doubleValue)
+}
+struct Forecast: Equatable {
+  var q: Sample, rate: Double?, seconds: Double?, stale: Bool, expired: Bool, count: Int,
+    active: Double
+  var left: Double { 100 - q.used }
+  var cycle: String {
+    q.minutes == 10080 ? "周" : q.minutes % 60 == 0 ? "\(q.minutes/60) 小时" : "\(q.minutes) 分钟"
+  }
+}
+func predict(_ samples: [Sample], _ spans: [Span], _ now: Double) -> [Forecast] {
+  let sorted = samples.filter { $0.t <= now }.sorted { $0.t < $1.t }
+  guard let pool = sorted.last?.pool else { return [] }
+  let recent = Array(sorted.reversed().prefix(while: { $0.pool == pool }).reversed())
+  var result = [Forecast]()
+  for slot in ["primary", "secondary"] {
+    let set = recent.filter { $0.slot == slot }
+    guard let q = set.last else { continue }
+    var last = q
+    var active = 0.0
+    var used = 0.0
+    var count = 1
+    for x in set.dropLast().reversed() {
+      guard x.reset == q.reset, x.minutes == q.minutes, x.t >= now - 86400, x.used <= last.used
+      else { break }
+      if last.t == x.t {
+        if last.used != x.used { break }
+        continue
+      }
+      let d = duration(union(spans, x.t, last.t))
+      let delta = last.used - x.used
+      if d == 0 && delta > 0 || active + d > 7200 { break }
+      active += d
+      used += delta
+      count += 1
+      last = x
+    }
+    let stale = now - q.t > 900
+    let expired = now >= q.reset
+    let r: Double? =
+      !stale && !expired && count >= 3 && active >= 1800 && used >= 2 ? used * 3600 / active : nil
+    result.append(
+      Forecast(
+        q: q, rate: r, seconds: r.map { (100 - q.used) * 3600 / $0 }, stale: stale,
+        expired: expired, count: count, active: active))
+  }
+  func rank(_ f: Forecast) -> Double {
+    if f.expired { return 1e16 }
+    if f.stale { return 1e15 }
+    if f.left == 0 { return 0 }
+    if let d = f.seconds, d < f.q.reset - now { return d }
+    return 1e13 + f.left
+  }
+  return result.sorted { rank($0) < rank($1) }
+}
+struct Stats: Equatable {
+  var tokens = 0, input = 0, output = 0, cache = 0, unknown = 0, priced = 0, usd = Decimal(),
+    missing = Set<String>(), bins = Array(repeating: 0, count: 48)
+  var spans = [Span](), latest = 0.0, running = false, status = "最近活跃", estimated = false
+  var time: Double { duration(spans) }
+  mutating func add(_ u: Usage, _ e: Event, _ day: Double, _ now: Double) {
+    tokens += u.n
+    bins[min(47, max(0, Int((e.t - day) * 48 / max(1, now - day))))] += u.n
+    if u.valid {
+      input += u.i
+      output += u.o
+      cache += u.c
+    } else {
+      unknown += u.n
+    }
+    if e.last == u, let v = cost(u, e.model, e.t) {
+      usd += v
+      priced += u.n
+    } else {
+      missing.insert(
+        !u.valid
+          ? "拆分待核"
+          : e.last != u
+            ? "请求边界未知" : e.t < priceStart ? "早于费率版本" : e.model.isEmpty ? "模型未知" : e.model)
+    }
+  }
+}
+struct Report: Equatable {
+  var all = Stats(), rows = [String](), groups = [String: Stats](), forecasts = [Forecast](),
+    bad = 0, gaps = 0, replayed = 0, duplicate = 0, zero = 0, events = 0, day = 0.0, now = 0.0,
+    sum = 0.0, firstGap: Double?, lastGap: Double?
+  var sleepRemoved = 0.0, sleepEstimated = false, foreignTokens = 0, foreignUSD = Decimal(), retained = 0, skipped = 0
+  var issues = [Issue](), recoveredToday = 0, confirmed = 0, confirmedToday = 0,
+    confirmedTokensToday = 0
+  mutating func gap(_ t: Double, _ reason: String) {
+    issues.append(Issue(reason: reason, time: t))
+    gaps += 1
+    firstGap = min(firstGap ?? t, t)
+    lastGap = max(lastGap ?? t, t)
+  }
+}
+struct Finger: Hashable { let t: Double, turn: String, u: Usage }
+func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(), recoverForeign: Bool = true) -> Report {
+  var r = Report()
+  r.now = now
+  r.day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
+  let day = r.day
+  let lower = min(day, now - 86400)
+  let grouped = Dictionary(grouping: files, by: { $0.id })
+  var logs = [String: Log]()
+  var archived = Set<String>()
+  for id in grouped.keys.sorted() {
+    let parts = grouped[id]!
+    if parts.allSatisfy({ $0.archive }) { archived.insert(id) }
+    let ordered = parts.sorted { $0.events.count > $1.events.count }
+    var l = ordered[0]
+    if ordered.count > 1 {
+      var seen = Set(l.events)
+      for p in ordered.dropFirst() {
+        for e in p.events where seen.insert(e).inserted { l.events.append(e) }
+      }
+      l.events.sort { $0.t < $1.t }
+    }
+    logs[id] = l
+    r.bad += l.bad
+    r.issues += l.issues.filter { ($0.time ?? 0) <= now }
+  }
+  func proven(_ l: Log, _ e: Event, _ u: Usage, _ v: Usage, _ task: [Event]) -> Bool {
+    guard !l.origin, l.foreignMeta == 1, let source = l.foreignID, source != l.id,
+      grouped[l.id]?.count == 1, grouped[source]?.count == 1,
+      let prior = logs[source], prior.origin, !e.turn.isEmpty,
+      u.valid, v.valid, v.n > 0, u.n > v.n,
+      let start = task.first, start.kind == "task_started", start.t < e.t,
+      let meta = l.foreignTime, meta <= start.t,
+      !task.contains(where: { $0.t > e.t || ["task_complete", "turn_aborted"].contains($0.kind) }),
+      l.events.filter({ $0.t <= now && $0.turn == e.turn && $0.kind == "task_started" }).count == 1,
+      prior.events.contains(where: { x in x.t < start.t && x.total.map { $0.valid && u.diff($0) == v } == true })
+    else { return false }
+    for other in logs.values {
+      for x in other.events where x.t <= now {
+        if other.id != l.id && x.turn == e.turn { return false }
+        if other.id == l.id && x == e { continue }
+        if !e.eid.isEmpty && x.eid == e.eid { return false }
+        if x.t == e.t && (x.total == u || x.last == v) { return false }
+      }
+    }
+    return true
+  }
+  var samples = [Sample]()
+  var intervals = [Span]()
+  var ids = Set<String>()
+  var prints = Set<Finger>()
+  var turns = [String: Set<String>]()
+  func chain(_ id: String, _ parentsOnly: Bool) -> [String] {
+    var path = [id]
+    while let l = logs[path.last!] {
+      let p = parentsOnly || !l.parent.isEmpty ? l.parent : l.fork
+      guard !p.isEmpty, !path.contains(p) else { break }
+      path.append(p)
+    }
+    return path
+  }
+  var paths: [[String]] = logs.keys.map { chain($0, false) }
+  paths.sort { a, b in
+    if a.count == b.count { return a[0] < b[0] }
+    return a.count < b.count
+  }
+  for path in paths {
+    let id = path[0]
+    let l = logs[id]!
+    // Re-evaluate from immutable per-file events on every pass, including parent arrivals.
+    if !l.fork.isEmpty && (logs[l.fork] == nil || path.contains(where: { logs[$0] == nil })) {
+      if let first = l.events.first(where: { $0.t <= now }) { r.gap(first.t, "pendingForkParent") }
+      continue
+    }
+    let root = chain(id, true).last!
+    var inherited = Set<String>()
+    var ancestorEvents = Set<Finger>()
+    for a in path.dropFirst() {
+      inherited.formUnion(turns[a] ?? [])
+      if let parent = logs[a] {
+        for e in parent.events {
+          if let u = e.total { ancestorEvents.insert(Finger(t: e.t, turn: e.turn, u: u)) }
+        }
+      }
+    }
+    var base: Usage?
+    var tasks = [String: [Event]]()
+    var owned = Set<String>()
+    var local = Set<Finger>()
+    var row = r.groups[root] ?? Stats()
+    for e in l.events where e.t <= now {
+      let fp = e.total.map { Finger(t: e.t, turn: e.turn, u: $0) }
+      let history =
+        (!e.turn.isEmpty && inherited.contains(e.turn) && !l.fork.isEmpty)
+        || (fp.map { ancestorEvents.contains($0) } ?? false)
+      if history {
+        if let u = e.total {
+          // Only the inherited prefix can establish a baseline. Late copies must not rewind it.
+          if local.isEmpty { base = u }
+          r.replayed += 1
+        }
+        continue
+      }
+      if !e.turn.isEmpty { owned.insert(e.turn) }
+      if e.kind == "token_count" {
+        samples += e.samples
+        guard let u = e.total else { continue }
+        r.events += 1
+        guard let fp = fp, local.insert(fp).inserted else {
+          r.duplicate += 1
+          continue
+        }
+        let old = base
+        base = u
+        var d = u
+        var recovered = false, retainedReason: String?
+        if let b = old {
+          d = u.diff(b)
+          if d.n == 0 {
+            r.zero += 1
+            continue
+          }
+        }
+        if old == nil || d.n < 0 {
+          if u.n == 0 { continue }
+          if old == nil && l.origin && e.last?.n == u.n
+            && (l.fork.isEmpty
+              || (!e.turn.isEmpty && logs[l.fork] != nil && !inherited.contains(e.turn)))
+          {
+            d = u
+          } else if old == nil, l.origin, !l.fork.isEmpty, l.parent.isEmpty, !e.turn.isEmpty,
+            !inherited.contains(e.turn), let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n,
+            let ancestor = logs[l.fork], ancestor.origin,
+            ancestor.events.contains(where: { event in
+              event.t <= e.t && event.total.map { $0.valid && u.diff($0) == v } == true
+            })
+          {
+            d = v
+            r.confirmed += 1
+            if e.t >= day {
+              r.confirmedToday += 1
+              r.confirmedTokensToday += v.n
+            }
+          } else if recoverForeign, old == nil, let v = e.last, proven(l, e, u, v, tasks[e.turn] ?? []) {
+            d = v
+            recovered = true
+          } else if l.origin, let v = e.last, v.valid, v.n <= u.n, !e.turn.isEmpty,
+            tasks[e.turn]?.first?.kind == "task_started"
+          {
+            d = v
+            retainedReason = old == nil ? "firstRetainLast" : "rollbackRetainLast"
+          } else {
+            let reason =
+              old != nil
+              ? "rollback"
+              : !l.origin
+                ? "noOrigin"
+                : e.last == nil
+                  ? "noLast"
+                  : e.last?.valid != true
+                    ? "invalidLast" : e.last!.n > u.n ? "lastExceedsTotal" : "firstMismatch"
+            r.skipped += 1
+            r.gap(e.t, reason)
+            continue
+          }
+        }
+        guard d.n > 0 else { continue }
+        let identity = root + "|" + e.eid
+        if !e.eid.isEmpty && !ids.insert(identity).inserted {
+          r.duplicate += 1
+          continue
+        }
+        if !e.turn.isEmpty
+          && !prints.insert(Finger(t: e.t, turn: root + "|" + e.turn, u: u)).inserted
+        {
+          r.duplicate += 1
+          continue
+        }
+        if let reason = retainedReason {
+          r.retained += 1
+          r.gap(e.t, reason)
+          if e.t >= day { r.recoveredToday += d.n }
+        }
+        if e.t >= day {
+          if recovered {
+            r.foreignTokens += d.n
+            r.foreignUSD += cost(d, e.model, e.t) ?? 0
+          }
+          row.add(d, e, day, now)
+          r.all.add(d, e, day, now)
+        }
+      }
+      if e.t >= row.latest {
+        row.latest = e.t
+        row.status = e.kind == "turn_aborted" ? "已中止" : e.kind == "task_complete" ? "已结束" : "最近活跃"
+      }
+      if !e.turn.isEmpty {
+        tasks[e.turn, default: []].append(e)
+      } else if e.kind == "task_started" || e.kind == "task_complete" || e.kind == "turn_aborted" {
+        r.gap(e.t, "missingTurn")
+      }
+    }
+    turns[id] = owned.union(inherited)
+    for task in tasks.values {
+      let sorted = task.sorted { $0.t < $1.t }
+      guard let last = sorted.last, last.t >= lower else { continue }
+      let finish = sorted.last(where: { ["task_complete", "turn_aborted"].contains($0.kind) })
+      if let start = sorted.first(where: { $0.kind == "task_started" }), let end = finish,
+        end.t >= start.t
+      {
+        row.spans.append(Span(start.t, end.t))
+      } else {
+        row.estimated = true
+        for (a, b) in zip(sorted, sorted.dropFirst()) where b.t - a.t <= 300 {
+          row.spans.append(Span(a.t, b.t))
+        }
+        if finish == nil && now - last.t <= 90 {
+          row.running = true
+          row.spans.append(Span(last.t, now))
+        }
+      }
+    }
+    if row.latest > 0 { r.groups[root] = row }
+  }
+  let asleep = union(sleep.spans, lower, now)
+  r.sleepEstimated = sleep.estimated
+  for id in r.groups.keys.sorted() {
+    var s = r.groups[id]!
+    intervals += s.spans
+    s.spans = awake(union(s.spans, day, now), asleep)
+    s.estimated = s.estimated || sleep.estimated
+    r.sum += s.time
+    r.all.estimated = r.all.estimated || s.estimated
+    r.groups[id] = s
+  }
+  let raw = union(intervals, day, now)
+  r.all.spans = awake(raw, asleep)
+  r.sleepRemoved = duration(raw) - r.all.time
+  r.forecasts = predict(samples, awake(union(intervals, lower, now), asleep), now)
+  r.rows = Array(
+    r.groups.keys.filter { !archived.contains($0) }.sorted {
+      let a = r.groups[$0]!.latest
+      let b = r.groups[$1]!.latest
+      return a == b ? $0 < $1 : a > b
+    }.prefix(4))
+  return r
+}

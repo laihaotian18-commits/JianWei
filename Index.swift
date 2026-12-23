@@ -1,0 +1,524 @@
+import CryptoKit
+import Darwin
+import Foundation
+import SQLite3
+
+typealias J = [String: Any]
+func dict(_ x: Any?) -> J { x as? J ?? [:] }
+func key(_ x: Any?) -> String {
+  guard let s = x as? String, !s.isEmpty, s.utf8.count <= 128,
+    s.utf8.allSatisfy({
+      $0 >= 45 && $0 <= 57 || $0 >= 65 && $0 <= 90 || $0 >= 97 && $0 <= 122 || $0 == 95 || $0 == 58
+    })
+  else { return "" }
+  return s
+}
+func num(_ x: Any?) -> Int? {
+  guard let n = x as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue >= 0,
+    n.doubleValue < 1e12, Double(n.intValue) == n.doubleValue
+  else { return nil }
+  return n.intValue
+}
+let precise: ISO8601DateFormatter = {
+  let f = ISO8601DateFormatter()
+  f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+  return f
+}()
+let simple = ISO8601DateFormatter()
+struct Usage: Codable, Hashable {
+  var n: Int, i: Int, c: Int, o: Int
+  init?(_ d: J) {
+    guard let t = num(d["total_tokens"]) else { return nil }
+    n = t
+    i = num(d["input_tokens"]) ?? -1
+    c = num(d["cached_input_tokens"] ?? d["cache_read_input_tokens"]) ?? -1
+    #if CHECKS
+      if c < 0 { probe["cacheMissing", default: 0] += 1 }
+      if c > i { probe["cacheExceeds", default: 0] += 1 }
+      if d["cache_creation_input_tokens"] != nil || d["cache_write_input_tokens"] != nil {
+        probe["writeField", default: 0] += 1
+      }
+    #endif
+    o = num(d["output_tokens"]) ?? -1
+    for field in ["cache_creation_input_tokens", "cache_write_input_tokens"] {
+      if let value = d[field], num(value) != 0 { c = -1 }
+    }
+  }
+  func diff(_ b: Usage) -> Usage {
+    var a = self
+    a.n -= b.n
+    a.i = b.i < 0 ? -1 : i - b.i
+    a.c = b.c < 0 ? -1 : c - b.c
+    a.o = b.o < 0 ? -1 : o - b.o
+    return a
+  }
+  var valid: Bool { i >= c && c >= 0 && o >= 0 && i + o == n }
+}
+struct Sample: Codable, Hashable {
+  var t: Double, pool: String, slot: String, minutes: Int, reset: Double, used: Double
+}
+struct Event: Codable, Hashable {
+  var t: Double, kind: String, turn: String, model: String = "", eid: String = "",
+    total: Usage? = nil, last: Usage? = nil, samples: [Sample] = []
+}
+struct Issue: Codable, Equatable {
+  let reason: String
+  let time: Double?
+}
+func prefixTime(_ data: Data) -> Double? {
+  let s = String(decoding: data.prefix(128), as: UTF8.self)
+  guard let key = s.range(of: "\"timestamp\""), let q = s[key.upperBound...].firstIndex(of: "\"")
+  else { return nil }
+  let value = String(s[s.index(after: q)...].prefix(while: { $0 != "\"" }))
+  return (precise.date(from: value) ?? simple.date(from: value))?.timeIntervalSince1970
+}
+// Preserve object structure across chunk boundaries. Never parse strings as embedded JSON.
+private struct Envelope {
+  var bytes = [UInt8](), quoted = false, escape = false, start = 0, dropped = false, arrays = 0,
+    failed = false
+  mutating func push(_ data: Data) {
+    guard !failed else { return }
+    for b in data {
+      guard bytes.count < 65536 else {
+        failed = true
+        return
+      }
+      if quoted {
+        let end = !escape && b == 34
+        escape = !escape && b == 92
+        if arrays == 0 {
+          if end {
+            bytes.append(34)
+          } else if !dropped {
+            if bytes.count - start >= 512 {
+              bytes.removeSubrange(start...)
+              dropped = true
+            } else {
+              bytes.append(b)
+            }
+          }
+        }
+        if end { quoted = false }
+      } else if b == 34 {
+        quoted = true
+        dropped = false
+        escape = false
+        if arrays == 0 {
+          bytes.append(b)
+          start = bytes.count
+        }
+      } else if b == 91 {
+        if arrays == 0 { bytes.append(b) }
+        arrays += 1
+      } else if b == 93 {
+        arrays -= 1
+        if arrays < 0 {
+          failed = true
+          return
+        }
+        if arrays == 0 { bytes.append(b) }
+      } else if arrays == 0 {
+        bytes.append(b)
+      }
+    }
+  }
+}
+private let responseHeader = try! NSRegularExpression(
+  pattern:
+    #"^\s*\{\s*(?:"timestamp"\s*:\s*"[0-9TZ:.+-]+"\s*,\s*)?"type"\s*:\s*"response_item"\s*[,}]"#)
+private func responseOnly(_ data: Data) -> Bool {
+  let head = data.prefix(192)
+  guard head.range(of: Data("response_item".utf8)) != nil else { return false }
+  let s = String(decoding: head, as: UTF8.self)
+  return responseHeader.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+}
+struct Log: Codable, Equatable {
+  fileprivate mutating func oversized(_ env: Envelope, expected: String) {
+    let data = Data(env.bytes)
+    guard !env.failed, !env.quoted, env.arrays == 0,
+      let j = (try? JSONSerialization.jsonObject(with: data)) as? J
+    else {
+      reject("oversize.unresolved", prefixTime(data))
+      return
+    }
+    let type = key(j["type"])
+    let k = key(dict(j["payload"])["type"])
+    let known = [
+      "token_count", "task_started", "task_complete", "turn_aborted", "agent_message",
+      "user_message", "agent_reasoning", "exec_command_end", "function_call_output",
+      "patch_apply_end", "mcp_tool_call_end", "collab_agent_spawn_end", "collab_waiting_end",
+      "web_search_end", "tool_result", "context_compacted",
+    ]
+    let label: String
+    switch type {
+    case "compacted", "response_item", "turn_context", "session_meta": label = type
+    case "event_msg" where !k.isEmpty:
+      label = "event_msg." + (known.contains(k) ? k : "nonMeterNonBoundary")
+    default:
+      reject("oversize.unresolved", prefixTime(data))
+      return
+    }
+    let stamp = j["timestamp"] as? String ?? ""
+    issues.append(
+      Issue(
+        reason: "classified." + label,
+        time: (precise.date(from: stamp) ?? simple.date(from: stamp))?.timeIntervalSince1970))
+    line(data, expected: expected)
+  }
+  var issues = [Issue](), foreignMeta = 0
+  var foreignID: String?, foreignTime: Double?
+  mutating func reject(_ reason: String, _ t: Double?) {
+    bad += 1
+    issues.append(Issue(reason: reason, time: t))
+  }
+  var id = "", fork = "", parent = "", turn = "", model = "", events = [Event](), bad = 0,
+    offset = 0, size = 0, stamp = 0.0, edge = Data(), archive = false, origin = false
+  mutating func line(_ data: Data, expected: String) {
+    guard !data.isEmpty else { return }
+    guard let j = (try? JSONSerialization.jsonObject(with: data)) as? J else {
+      reject("invalidJSON", prefixTime(data))
+      return
+    }
+    let p = dict(j["payload"])
+    let type = key(j["type"])
+    if type == "session_meta" {
+      let sid = key(p["id"])
+      guard !sid.isEmpty else {
+        reject("metaID", prefixTime(data))
+        return
+      }
+      if !expected.isEmpty && sid != expected {
+        foreignMeta += 1
+        if events.isEmpty && foreignMeta == 1 {
+          foreignID = sid
+          let stamp = j["timestamp"] as? String ?? ""
+          foreignTime = (precise.date(from: stamp) ?? simple.date(from: stamp))?.timeIntervalSince1970
+        } else { foreignID = "" }
+        return
+      }
+      if id.isEmpty || id == sid || !origin || (expected.isEmpty && key(p["forked_from_id"]) == id)
+      {
+        id = sid
+        origin = true
+        let sub = dict(dict(dict(p["source"])["subagent"])["thread_spawn"])
+        parent = key(sub["parent_thread_id"] ?? p["parent_thread_id"] ?? p["parent_session_id"])
+        fork = key(p["forked_from_id"] ?? p["forked_from"] ?? p["forked_from_thread_id"])
+      }
+      return
+    }
+    let k = key(p["type"])
+    let tid = key(p["turn_id"] ?? j["turn_id"])
+    if type == "turn_context" {
+      if !tid.isEmpty { turn = tid }
+      model = key(p["model"])
+      return
+    }
+    guard type == "event_msg",
+      [
+        "task_started", "task_complete", "turn_aborted", "token_count", "agent_message",
+        "agent_reasoning", "exec_command_end", "function_call_output",
+      ].contains(k)
+    else { return }
+    let s = j["timestamp"] as? String ?? ""
+    guard let t = (precise.date(from: s) ?? simple.date(from: s))?.timeIntervalSince1970 else {
+      reject("timestamp", nil)
+      return
+    }
+    if k == "task_started" {
+      turn = tid
+      model = ""
+    }
+    let info = dict(p["info"])
+    let m = key(p["model"] ?? info["model"])
+    var e = Event(
+      t: t, kind: k, turn: tid.isEmpty ? turn : tid, model: m.isEmpty ? model : m,
+      eid: key(p["event_id"] ?? j["event_id"] ?? p["request_id"]))
+    if k == "token_count" {
+      e.total = Usage(dict(info["total_token_usage"]))
+      e.last = Usage(dict(info["last_token_usage"]))
+      if !info.isEmpty && e.total == nil {
+        reject(info["total_token_usage"] == nil ? "missingTotal" : "invalidTotal", t)
+      }
+      let r = dict(p["rate_limits"])
+      for slot in ["primary", "secondary"] {
+        let q = dict(r[slot])
+        guard let u = q["used_percent"] as? Double, (0...100).contains(u),
+          let w = num(q["window_minutes"] ?? q["window_duration_mins"]), w > 0,
+          let reset = num(q["resets_at"]), Double(reset) > t
+        else { continue }
+        e.samples.append(
+          Sample(
+            t: t, pool: key(r["limit_id"]) + ":" + key(r["plan_type"]), slot: slot, minutes: w,
+            reset: Double(reset), used: u))
+      }
+    }
+    events.append(e)
+    if k == "task_complete" || k == "turn_aborted" {
+      turn = ""
+      model = ""
+    }
+  }
+}
+func displayName(_ id: String, _ names: [String: String]) -> String {
+  guard let title = names[id] else { return "会话 · " + id.suffix(8) }
+  return names.contains(where: { $0.key != id && $0.value == title })
+    ? title + " · " + id.suffix(8) : title
+}
+// UI only. No title is part of a Codable index object or a diagnostic.
+func readNames(_ root: URL, _ ids: [String]) -> [String: String] {
+  let selected = Set(ids.prefix(4))
+  var names = [String: String]()
+  guard !selected.isEmpty, let f = try? safeOpen(root.appendingPathComponent("session_index.jsonl"))
+  else { return [:] }
+  defer { try? f.close() }
+  var line = Data()
+  var skip = false
+  while let block = try? f.read(upToCount: 65536), !block.isEmpty {
+    for byte in block {
+      if byte == 10 {
+        if !skip {
+          autoreleasepool {
+            guard let j = (try? JSONSerialization.jsonObject(with: line)) as? J,
+              let id = j["id"] as? String, selected.contains(id),
+              let title = j["thread_name"] as? String
+            else { return }
+            let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            names[id] = text.isEmpty ? nil : text
+          }
+        }
+        line.removeAll(keepingCapacity: true)
+        skip = false
+      } else if line.count < 65536 {
+        line.append(byte)
+      } else {
+        skip = true
+      }
+    }
+  }
+  return names
+}
+enum Failure: Error { case storage, read, changed, check }
+let fm = FileManager.default
+let home = URL(
+  fileURLWithPath: ProcessInfo.processInfo.environment["CODEX_HOME"]
+    ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path)
+func safeOpen(_ u: URL) throws -> FileHandle {
+  let fd = open(u.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+  var st = stat()
+  guard fd >= 0, fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1 else {
+    if fd >= 0 { close(fd) }
+    throw Failure.read
+  }
+  return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+}
+func digest(_ f: FileHandle, _ n: Int) throws -> Data {
+  var h = SHA256()
+  for pos in Set([0, max(0, n / 2 - 2048), max(0, n - 4096)]).sorted() {
+    try f.seek(toOffset: UInt64(pos))
+    h.update(data: try f.read(upToCount: min(4096, n - pos)) ?? Data())
+  }
+  return Data(h.finalize())
+}
+final class Index {
+  var db: OpaquePointer?, files = [String: Log](), loaded = false, bytes = 0, errors = 0
+  init(_ path: String = ":memory:") throws {
+    guard sqlite3_open(path, &db) == SQLITE_OK else { throw Failure.storage }
+    sqlite3_busy_timeout(db, 1500)
+    try sql("CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY,v BLOB NOT NULL)")
+  }
+  deinit { sqlite3_close(db) }
+  func sql(_ s: String) throws {
+    guard sqlite3_exec(db, s, nil, nil, nil) == SQLITE_OK else { throw Failure.storage }
+  }
+  func load() throws {
+    var stmt: OpaquePointer?
+    defer { sqlite3_finalize(stmt) }
+    guard sqlite3_prepare_v2(db, "SELECT k,v FROM cache", -1, &stmt, nil) == SQLITE_OK else {
+      throw Failure.storage
+    }
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      let k = String(cString: sqlite3_column_text(stmt, 0))
+      let d = Data(bytes: sqlite3_column_blob(stmt, 1), count: Int(sqlite3_column_bytes(stmt, 1)))
+      files[k] = try? PropertyListDecoder().decode(Log.self, from: d)
+    }
+    loaded = true
+  }
+  func save(_ k: String, _ l: Log) throws {
+    var stmt: OpaquePointer?
+    defer { sqlite3_finalize(stmt) }
+    guard
+      sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO cache VALUES ('\(k)',?)", -1, &stmt, nil)
+        == SQLITE_OK
+    else { throw Failure.storage }
+    let d = try PropertyListEncoder().encode(l)
+    try d.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
+      guard sqlite3_bind_blob(stmt, 1, p.baseAddress, Int32(p.count), nil) == SQLITE_OK,
+        sqlite3_step(stmt) == SQLITE_DONE
+      else { throw Failure.storage }
+    }
+  }
+  private var dirs = [URL: String](), paths = [URL: String]()
+  private func key(_ a: stat) -> String {
+    "\(a.st_dev)_\(a.st_ino)_\(a.st_birthtimespec.tv_sec)_\(a.st_birthtimespec.tv_nsec)"
+  }
+  private func mark(_ u: URL) -> String {
+    var a = stat()
+    guard lstat(u.path, &a) == 0 else { return "-\(errno)" }
+    return key(a) + "_\(a.st_mtimespec.tv_sec)_\(a.st_mtimespec.tv_nsec)"
+  }
+  // Only the index queue accesses this in-memory inventory. Never persist paths.
+  var inventories = 0
+  func poll(_ root: URL) throws -> [Log]? {
+    bytes = 0
+    guard !dirs.isEmpty, errors == 0, dirs.allSatisfy({ mark($0.key) == $0.value }) else {
+      return try scan(root)
+    }
+    var changed = [URL]()
+    for (url, k) in paths {
+      var a = stat()
+      guard lstat(url.path, &a) == 0, a.st_nlink == 1, key(a) == k, let l = files[k] else {
+        return try scan(root)
+      }
+      let stamp = Double(a.st_mtimespec.tv_sec) + Double(a.st_mtimespec.tv_nsec) / 1e9
+      if a.st_size != l.size || stamp != l.stamp { changed.append(url) }
+    }
+    if changed.isEmpty { return nil }
+    return try scan(root, only: changed)
+  }
+  func scan(_ root: URL, only: [URL]? = nil) throws -> [Log] {
+    if !loaded { try load() }
+    bytes = 0
+    errors = 0
+    var next = only == nil ? [String: Log]() : files
+    var work = [(URL, Bool)]()
+    var newDirs = dirs
+    var newPaths = paths
+    if let only {
+      work = only.map { ($0, files[paths[$0]!]!.archive) }
+    } else {
+      inventories += 1
+      newDirs = [:]
+      newPaths = [:]
+      for name in ["sessions", "archived_sessions"] {
+        let dir = root.appendingPathComponent(name)
+        newDirs[dir] = mark(dir)
+        var st = stat()
+        if lstat(dir.path, &st) != 0 {
+          if errno != ENOENT { errors += 1 }
+          continue
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR,
+          let it = fm.enumerator(
+            at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles],
+            errorHandler: { _, _ in
+              self.errors += 1
+              return true
+            })
+        else {
+          errors += 1
+          continue
+        }
+        for case let url as URL in it {
+          if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            newDirs[url] = mark(url)
+          } else if url.pathExtension == "jsonl" {
+            work.append((url, name != "sessions"))
+          }
+        }
+      }
+    }
+    try sql("BEGIN IMMEDIATE")
+    defer { if sqlite3_get_autocommit(db) == 0 { try? sql("ROLLBACK") } }
+    for (url, arch) in work {
+      do {
+        try autoreleasepool {
+          let f = try safeOpen(url)
+          defer { try? f.close() }
+          var a = stat()
+          guard fstat(f.fileDescriptor, &a) == 0 else { throw Failure.read }
+          let k =
+            "\(a.st_dev)_\(a.st_ino)_\(a.st_birthtimespec.tv_sec)_\(a.st_birthtimespec.tv_nsec)"
+          let size = Int(a.st_size)
+          let stamp = Double(a.st_mtimespec.tv_sec) + Double(a.st_mtimespec.tv_nsec) / 1e9
+          if only != nil && paths[url] != k { throw Failure.changed }
+          newPaths[url] = k
+          var l = files[k] ?? Log()
+          if l.foreignMeta > 0 && l.foreignID == nil { l = Log() }
+          if l.size == size && l.stamp == stamp && l.archive == arch {
+            next[k] = l
+            return
+          }
+          let tail = String(url.deletingPathExtension().lastPathComponent.suffix(36))
+          let expected = UUID(uuidString: tail) != nil ? tail : ""
+          if size < l.size || (size == l.size && stamp != l.stamp) { l = Log() }
+          if l.offset > 0 {
+            let hash = try digest(f, l.offset)
+            if hash != l.edge { l = Log() }
+          }
+          try f.seek(toOffset: UInt64(l.offset))
+          var pos = l.offset
+          var line = Data()
+          var large = false
+          var skipBody = false
+          var envelope = Envelope()
+          while pos < size {
+            guard let chunk = try f.read(upToCount: min(size - pos, 262144)), !chunk.isEmpty
+            else { throw Failure.changed }
+            bytes += chunk.count
+            autoreleasepool {
+              var start = 0
+              while start < chunk.count {
+                let end = chunk[start...].firstIndex(of: 10) ?? chunk.count
+                if !large && line.count + end - start > 2_097_152 {
+                  large = true
+                  skipBody = responseOnly(line)
+                  if !skipBody { envelope.push(line) }
+                  line = Data()
+                }
+                if large {
+                  if !skipBody { envelope.push(chunk[start..<end]) }
+                } else {
+                  line.append(chunk[start..<end])
+                }
+                if end < chunk.count {
+                  if large {
+                    if !skipBody { autoreleasepool { l.oversized(envelope, expected: expected) } }
+                    envelope = Envelope()
+                    skipBody = false
+                  } else if !responseOnly(line) {
+                    autoreleasepool { l.line(line, expected: expected) }
+                  }
+                  l.offset = pos + end + 1
+                  line.removeAll(keepingCapacity: true)
+                  large = false
+                }
+                start = end + 1
+              }
+            }
+            pos += chunk.count
+          }
+          if l.id.isEmpty { l.id = expected.isEmpty ? k : expected }
+          l.archive = arch
+          l.edge = try digest(f, l.offset)
+          l.size = size
+          l.stamp = stamp
+          try save(k, l)
+          if l.size > 8_000_000 { sqlite3_db_release_memory(db) }
+          next[k] = l
+        }
+      } catch Failure.storage { throw Failure.storage } catch { errors += 1 }
+    }
+    if errors > 0 && next.isEmpty { throw Failure.read }
+    if errors == 0 {
+      for k in files.keys where next[k] == nil {
+        guard k.allSatisfy({ $0.isNumber || $0 == "_" || $0 == "-" }) else { throw Failure.storage }
+        try sql("DELETE FROM cache WHERE k='\(k)'")
+      }
+    }
+    try sql("COMMIT")
+    dirs = newDirs
+    paths = newPaths
+    files = next
+    return next.keys.sorted().compactMap { next[$0] }
+  }
+}

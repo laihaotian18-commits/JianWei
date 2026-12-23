@@ -1,0 +1,128 @@
+#if WATCHCHECK
+  import Foundation
+  @main struct WatchChecks {
+    static func main() throws {
+      let root = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent(
+        UUID().uuidString)
+      for d in ["sessions", "archived_sessions"] {
+        try fm.createDirectory(
+          at: root.appendingPathComponent(d), withIntermediateDirectories: true)
+      }
+      defer { try? fm.removeItem(at: root) }
+      let file = root.appendingPathComponent("sessions/test.jsonl")
+      let header = Data("{\"type\":\"session_meta\",\"payload\":{\"id\":\"test\"}}\n".utf8)
+      try header.write(to: file)
+      let cache = try Index(root.appendingPathComponent("index.db").path)
+      let store = Store(source: root, cache: cache)
+      let watch = Watch(store)
+      defer { watch.stop() }
+      func now() -> Double { ProcessInfo.processInfo.systemUptime }
+      var published = -1
+      var at = 0.0
+      store.changed = { [weak store] in
+        at = now()
+        published = store?.report?.all.tokens ?? -2
+      }
+      func wait(_ n: Int) throws {
+        let limit = now() + 10
+        while published != n && now() < limit {
+          RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard published == n else {
+          print("timeout", n, published)
+          throw Failure.check
+        }
+      }
+      store.refresh()
+      try wait(0)
+      watch.start()
+      guard watch.stream != nil, watch.fallback != nil else {
+        print("stream unavailable")
+        throw Failure.check
+      }
+      var times = [Double]()
+      var bytes = header.count
+      let f = try FileHandle(forWritingTo: file)
+      try f.seekToEnd()
+      defer { try? f.close() }
+      if CommandLine.arguments.contains("--burst") {
+        watch.visible = true
+        var starts = [Double]()
+        var delays = [Double]()
+        store.changed = { [weak store] in
+          let end = now()
+          published = store?.report?.all.tokens ?? -2
+          while delays.count < published { delays.append(1000 * (end - starts[delays.count])) }
+        }
+        for n in 1...26 {
+          let stamp = simple.string(from: Date())
+          let data = Data(
+            "{\"timestamp\":\"\(stamp)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"turn_id\":\"t\",\"info\":{\"total_token_usage\":{\"total_tokens\":\(n)},\"last_token_usage\":{\"total_tokens\":1}}}}\n"
+              .utf8)
+          try f.write(contentsOf: data)
+          starts.append(now())
+          bytes += data.count
+          RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        }
+        try wait(26)
+        let a = delays.sorted()
+        precondition(bytes == store.scanned && cache.inventories == 1 && a.count == 26)
+        print(
+          "PASS burst 26 median p95 max ms", (a[12] + a[13]) / 2, a[24], a[25], "events",
+          watch.events, "ticks", watch.ticks)
+        return
+      }
+      // Keep the real stream running, but never let a callback rescue a broken timer.
+      let silent = CommandLine.arguments.contains("--silent")
+      watch.suppressEventRefresh = silent
+      for n in 1...(silent ? 4 : 43) {
+        if silent && n == 3 { watch.visible = true }
+        let previousTicks = watch.ticks
+        if n == 41 {
+          watch.stop()
+          watch.visible = true
+          precondition(watch.activity != nil)
+        }
+        if n == 42 {
+          watch.visible = false
+          precondition(watch.activity == nil)
+        }
+        if n == 43 {
+          watch.start { _ in false }
+          precondition(watch.fallback != nil && watch.stream == nil)
+        }
+        let stamp = simple.string(from: Date())
+        let data = Data(
+          "{\"timestamp\":\"\(stamp)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"turn_id\":\"t\",\"info\":{\"total_token_usage\":{\"total_tokens\":\(n)},\"last_token_usage\":{\"total_tokens\":1}}}}\n"
+            .utf8)
+        try f.write(contentsOf: data)
+        let start = now()
+        bytes += data.count
+        try wait(n)
+        let ms = (at - start) * 1000
+        precondition(bytes == store.scanned && ms >= 0)
+        if silent {
+          guard watch.stream != nil, watch.fallback != nil, watch.ticks > previousTicks,
+            cache.inventories == 1, ms < (watch.visible ? 4000 : 8000)
+          else { print("silent failure", n, ms, watch.ticks); throw Failure.check }
+          print("PASS held-open silent", n, "ms", ms, "events", watch.events, "ticks", watch.ticks)
+          continue
+        }
+        if n > 40 { print("PASS fallback", n, "ms", ms, "bytes", bytes) } else { times.append(ms) }
+        if n == 40 {
+          let a = times.sorted()
+          print("PASS FSEvents 40 median p95 max ms", (a[19] + a[20]) / 2, a[37], a[39])
+          print("events", watch.events, "ticks", watch.ticks, "inventories", cache.inventories)
+          precondition(cache.inventories == 1)
+          let last = at
+          let checked = store.checked
+          watch.visible = true
+          RunLoop.main.run(until: Date().addingTimeInterval(2.4))
+          precondition(store.checked > checked && at == last && store.scanned == bytes)
+          print("idle check PASS")
+          fflush(stdout)
+        }
+      }
+    }
+  }
+#endif

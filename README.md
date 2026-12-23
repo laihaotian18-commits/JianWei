@@ -1,0 +1,41 @@
+# 见微 · JianWei
+
+> **源码公开，仅供个人非商业使用。** 允许自行编译、使用和修改。禁止商用，未经授权不得对外分发。详见[个人非商业使用许可协议](LICENSE)。
+
+> Source available for personal, non-commercial use only. Commercial use is prohibited. See [LICENSE](LICENSE).
+
+一款用于查看本机 Codex 用量的 macOS 菜单栏应用。点击山形图标，查看今日 Token、活跃时长、API 等价金额和最近四个主会话。
+
+## 安装与运行
+
+需要 Apple Silicon Mac、macOS 14 或更新版本及支持 Swift 的 Xcode 命令行工具。在仓库根目录运行以下命令。
+
+```sh
+zsh build.sh
+open Release/见微.app
+```
+
+构建脚本会先运行合成测试，再生成本地临时签名的应用。右键菜单栏图标可以设置人民币换算汇率或退出。
+
+## 如何理解统计结果
+
+- 输入包含缓存读取，输出包含推理。合计按用量增量计算，分支回放和子任务按可验证的归属去重。
+- 活跃时间按并行任务区间合并，累计时间为各主会话活跃时间之和。可读取睡眠历史时扣除系统睡眠，遇到缺失事件时会使用估算。
+- 费用按内置模型标准费率折算，仅用于比较。价格快照与适用范围见应用内金额说明和 Core.swift。缺少单价或请求边界的部分不推算收费。
+- 剩余活跃时间根据本地额度快照和近期消耗速度试算。重置倒计时使用自然时间。其他设备产生的用量可能影响估算。
+
+## 本地数据
+
+应用读取 CODEX_HOME（默认 ~/.codex）下的 sessions、archived_sessions 和 session_index.jsonl。会话标题在面板打开时按需读取。应用使用系统电源日志计算睡眠区间，统计索引保存在当前用户的 Application Support 目录。无需 API 密钥。请勿在反馈中上传原始日志、凭证、缓存或含私人会话的截图。
+
+## 开发与测试
+
+日常开发使用 dev，稳定版本使用 main。提交前运行以下检查。生成的应用与测试文件位于 Release，不进入版本库。
+
+```sh
+zsh build.sh test
+zsh build.sh layout
+zsh build.sh watch --burst
+```
+
+开发、代码审核与验收均由 **lai** 负责。
