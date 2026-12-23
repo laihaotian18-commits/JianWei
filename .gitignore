@@ -6,6 +6,8 @@
 !/App.swift
 !/Checks.swift
 !/Core.swift
+!/Consumption.swift
+!/ConsumptionView.swift
 !/Index.swift
 !/LayoutChecks.swift
 !/Mountain.swift

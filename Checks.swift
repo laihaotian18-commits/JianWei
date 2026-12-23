@@ -195,6 +195,34 @@ func tests() throws {
   }
   func run(_ logs: Log...) -> Report { compute(logs, now) }
   do {
+    var l = Log(id:"fixture",origin:true)
+    func emit(_ t:Int,_ kind:String,_ id:String,_ fields:J = [:]) throws {
+      var p = fields; p["turn_id"] = id; p["type"] = kind
+      let data = try JSONSerialization.data(withJSONObject:["timestamp":simple.string(from:Date(timeIntervalSince1970:day+Double(t))),"type":kind == "context" ? "turn_context" : "event_msg","payload":p])
+      l.line(data,expected:"")
+    }
+    try emit(-30,"task_started","a"); try emit(1,"context","a",["model":"gpt-6.3-astra","effort":"high"])
+    try emit(10,"task_started","b"); try emit(11,"context","b",["model":"other","effort":"ultra"])
+    func meter(_ n:Int,_ id:String) throws {
+      func vector(_ k:Int) -> J { ["input_tokens":100*k,"output_tokens":20*k,"cached_input_tokens":50*k,"total_tokens":120*k,"reasoning_output_tokens":10*k] }
+      try emit(12+n,"token_count",id,["info":["total_token_usage":vector(n),"last_token_usage":vector(1)]])
+    }
+    try meter(1,"a"); try meter(2,"b"); try meter(3,"c")
+    try emit(60,"task_complete","a"); try emit(90,"task_complete","b")
+    let sleep = SleepWindow(spans:[Span(day+20,day+30)])
+    func detail(_ s:Selection) -> Consumption { let d=Consumption(now,s); d.collect([l],sleep); return d }
+    let d = detail(Selection()), e = detail(Selection(byEffort:true))
+    try check(d.total.stats.tokens == 360 && d.total.stats.cache == 150 && d.total.reasoning == 30 && d.total.stats.priced == 120,"reasoning and cache subsets only")
+    try check(e.rows["high"]?.stats.tokens == 120 && e.rows["ultra"]?.stats.priced == 0 && e.rows["未知"]?.stats.tokens == 120,"interleaved contexts never inherited")
+    try check(d.total.stats.time == 80 && e.rows["high"]?.stats.time == 50 && e.rows["ultra"]?.stats.time == 70,"group overlap, sleep and midnight clipping")
+    try check(detail(Selection(period:1)).total.stats.time == 30,"yesterday excludes midnight")
+    try check(detail(Selection(model:"other",effort:"high")).rows.isEmpty && detail(Selection(model:"other",effort:"ultra")).total.stats.tokens == 120,"cross filtering")
+    try check(detail(Selection(period:2)).bins.count == 7 && detail(Selection(period:3)).bins.count == 30,"calendar periods")
+    let db = try Index(); l.detailSchema = nil; try db.save("1",l); try db.load()
+    try check(db.files.isEmpty,"legacy cache cannot silently supply unknown dimensions")
+    l.detailSchema = 1; try db.save("1",l); try db.load(); try check(db.files["1"] == l,"detail metadata cache roundtrip")
+  }
+  do {
     for suffix in ["1200 secs ", "1200secs", "1200secs  ", "1200\tsecs \t\r"] {
       var reader = SleepReader()
       reader.parse("2026-12-23 00:00:00 +0800 Sleep    Entering Sleep state  " + suffix)
@@ -922,6 +950,16 @@ func stress() throws {
           let r = compute(logs, t, sleep: window) { gaps.append(($0, $1, $2)) }
           guard gaps.count == r.retained + r.skipped,
             r == compute(logs, t, sleep: window) else { throw Failure.check }
+          for byEffort in [false,true] {
+            let d = Consumption(t,Selection(byEffort:byEffort))
+            d.collect(logs,window)
+            guard d.total.stats.tokens == r.all.tokens, d.total.stats.usd == r.all.usd,
+              d.total.stats.priced == r.all.priced, abs(d.total.stats.time - r.all.time) < 0.001,
+              d.rows.values.reduce(0, { $0 + $1.stats.tokens }) == r.all.tokens,
+              d.rows.values.reduce(Decimal(), { $0 + $1.stats.usd }) == r.all.usd,
+              d.bins.reduce(0,+) == r.all.tokens else { throw Failure.check }
+            print("detail parity", byEffort ? "effort" : "model", d.rows.count, "priced",d.total.stats.priced)
+          }
           let control = compute(logs, t)
           guard control.all.tokens == r.all.tokens, control.all.usd == r.all.usd,
             r.all.tokens - before.all.tokens == r.foreignTokens, r.all.usd - before.all.usd == r.foreignUSD else { throw Failure.check }

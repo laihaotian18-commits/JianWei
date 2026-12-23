@@ -2,6 +2,7 @@
   import SwiftUI
   // Standalone fixture; intentionally linked without App.swift or any directory watcher.
   final class Store: ObservableObject {
+    var openUsage: (() -> Void)?
     var checked = priceStart + 36068
     @Published var detail = ""
     var timeline = false, draft = "", message = ""
@@ -119,7 +120,37 @@
           }
         }
       }
-      print("PASS layout", count, "viewport 454x540/708 row 55")
+      for light in [false,true] {
+        for mode in 0...3 {
+          let state = UsageModel()
+          state.choice = Selection(period:mode,byEffort:mode == 2)
+          let d = Consumption(priceStart + 3*86400 + 19*3600,state.choice)
+          if mode != 1 {
+            for i in 0..<d.dates.count where d.dates[i] < d.now {
+              let m = i % 5 == 1 ? "experimental-long-model-name-for-truncation-test-2026" : "gpt-6.3-astra"
+              let input = (i*19731)%130000+24000
+              let u = Usage(["total_tokens":input+4000,"input_tokens":input,"cached_input_tokens":12000,"output_tokens":4000])!
+              let t = d.dates[i], turn = "t\(i)"
+              let e = Event(t:t,kind:"token_count",turn:turn,model:m,last:u,effort:["high","medium","ultra","low",""][i%5],reasoning:2048)
+              d.record("example",e,u); d.recordTime("example",[e],[Span(t,t+840)][...])
+            }
+          }
+          d.earliest = d.start; d.finish(SleepWindow()); state.result = d
+          state.expanded = mode == 2 ? "high" : "gpt-6.3-astra"
+          let rect = NSRect(x:0,y:0,width:mode == 3 ? 620 : 900,height:mode == 3 ? 400 : 780)
+          let w = NSWindow(contentRect:rect,styleMask:.borderless,backing:.buffered,defer:false)
+          let host = NSHostingView(rootView: ConsumptionView(state:state,light:light).frame(width:rect.width,height:rect.height))
+          w.contentView = host; host.frame = rect
+          RunLoop.main.run(until:Date().addingTimeInterval(0.15)); host.layoutSubtreeIfNeeded()
+          precondition(host.fittingSize == rect.size && d.bins.reduce(0,+) == d.total.stats.tokens)
+          let image = host.bitmapImageRepForCachingDisplay(in:rect)!
+          host.cacheDisplay(in:rect,to:image)
+          let name = "consumption-" + (light ? "light" : "dark") + "-\(mode).png"
+          try! image.representation(using:.png,properties:[:])!.write(to:dir.appendingPathComponent(name))
+          print(name); w.contentView = nil
+        }
+      }
+      print("PASS layout", count, "viewport 454x540/708 row 55; consumption 8")
     }
   }
 #endif

@@ -60,7 +60,9 @@ struct Sample: Codable, Hashable {
 struct Event: Codable, Hashable {
   var t: Double, kind: String, turn: String, model: String = "", eid: String = "",
     total: Usage? = nil, last: Usage? = nil, samples: [Sample] = [], ordinal: Int? = nil
+  var effort: String?, reasoning: Int?
 }
+struct TurnInfo: Codable, Equatable { let model, effort: String }
 struct Issue: Codable, Equatable {
   let reason: String
   let time: Double?
@@ -139,6 +141,8 @@ struct Page: Codable, Equatable {
 struct Log: Codable, Equatable {
   var page: Page?, pageInvalid = false
   var rawPageOffsets: Bool? = true
+  var detailSchema: Int? = 1
+  var contexts: [String: TurnInfo]? = [:]
   // A compressed prefix is evidence only, never a billable rollout.
   var proofStamp: String?
   fileprivate mutating func oversized(_ env: Envelope, expected: String, rawEnd: Int) {
@@ -229,8 +233,9 @@ struct Log: Codable, Equatable {
     let k = key(p["type"])
     let tid = key(p["turn_id"] ?? j["turn_id"])
     if type == "turn_context" {
-      if !tid.isEmpty { turn = tid }
-      model = key(p["model"])
+      guard !tid.isEmpty else { return }
+      if turn.isEmpty { turn = tid }
+      contexts?[tid] = TurnInfo(model: key(p["model"]), effort: key(p["effort"]))
       return
     }
     guard type == "event_msg",
@@ -250,10 +255,14 @@ struct Log: Codable, Equatable {
     }
     let info = dict(p["info"])
     let m = key(p["model"] ?? info["model"])
+    let bound = tid.isEmpty ? turn : tid
+    let context = contexts?[bound]
     var e = Event(
-      t: t, kind: k, turn: tid.isEmpty ? turn : tid, model: m.isEmpty ? model : m,
+      t: t, kind: k, turn: bound, model: m.isEmpty ? (context?.model ?? "") : m,
       eid: key(p["event_id"] ?? j["event_id"] ?? p["request_id"]))
+    e.effort = context?.effort
     if k == "token_count" {
+      e.reasoning = num(dict(info["last_token_usage"])["reasoning_output_tokens"])
       e.total = Usage(dict(info["total_token_usage"]))
       e.last = Usage(dict(info["last_token_usage"]))
       if !info.isEmpty && e.total == nil {
@@ -275,7 +284,8 @@ struct Log: Codable, Equatable {
     e.ordinal = ordinal
     events.append(e)
     if k == "task_complete" || k == "turn_aborted" {
-      turn = ""
+      contexts?.removeValue(forKey: bound)
+      if bound == turn { turn = "" }
       model = ""
     }
   }
@@ -360,7 +370,9 @@ final class Index {
     while sqlite3_step(stmt) == SQLITE_ROW {
       let k = String(cString: sqlite3_column_text(stmt, 0))
       let d = Data(bytes: sqlite3_column_blob(stmt, 1), count: Int(sqlite3_column_bytes(stmt, 1)))
-      files[k] = try? PropertyListDecoder().decode(Log.self, from: d)
+      if let entry = try? PropertyListDecoder().decode(Log.self, from: d), entry.detailSchema == 1 {
+        files[k] = entry
+      }
     }
     loaded = true
   }
@@ -504,7 +516,19 @@ final class Index {
       if a.st_size != l.size || stamp != l.stamp { changed.append(url) }
     }
     if changed.isEmpty { return nil }
-    return try scan(root, only: changed)
+    let prior = files
+    let updated = try scan(root, only: changed)
+    // A response-only append on an unpaged file cannot change any measurement.
+    // Still commit its cursor. Never skip changed proof boundaries or rewritten history.
+    guard errors == 0, prior.count == files.count,
+      prior.keys.filter({ $0.hasPrefix("-") }).allSatisfy({ files[$0] != nil }) else { return updated }
+    for url in changed {
+      guard let k = paths[url], var old = prior[k], let new = files[k], old.page == nil,
+        new.page == nil, new.size > old.size else { return updated }
+      old.offset = new.offset; old.size = new.size; old.stamp = new.stamp; old.edge = new.edge
+      if old != new { return updated }
+    }
+    return nil
   }
   func scan(_ root: URL, only: [URL]? = nil) throws -> [Log] {
     if !loaded { try load() }

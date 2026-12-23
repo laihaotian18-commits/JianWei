@@ -139,12 +139,12 @@ struct Report: Equatable {
 struct Finger: Hashable { let t: Double, turn: String, u: Usage }
 // Observe only actual gaps, never join unrelated sessions by timestamp.
 func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
-             recoverForeign: Bool = true, auditGap: ((String, Log, Event) -> Void)? = nil) -> Report {
+             recoverForeign: Bool = true, detail: Consumption? = nil, auditGap: ((String, Log, Event) -> Void)? = nil) -> Report {
   var r = Report()
   r.now = now
   r.day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
   let day = r.day
-  let lower = min(day, now - 86400)
+  let lower = min(detail?.start ?? day, now - 86400)
   let grouped = Dictionary(grouping: files, by: { $0.id })
   var logs = [String: Log]()
   var archived = Set<String>()
@@ -407,6 +407,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
           auditGap?(reason, l, e)
           if e.t >= day { r.recoveredToday += d.n }
         }
+        if let detail, e.t >= detail.start { detail.record(id, e, d) }
         if e.t >= day {
           let charge = cost(d, e.model, e.t)
           if recovered {
@@ -431,6 +432,8 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     for task in tasks.values {
       let sorted = task.sorted { $0.t < $1.t }
       guard let last = sorted.last, last.t >= lower else { continue }
+      let spanStart = row.spans.count
+      defer { detail?.recordTime(id, sorted, row.spans.dropFirst(spanStart)) }
       let finish = sorted.last(where: { ["task_complete", "turn_aborted"].contains($0.kind) })
       if let start = sorted.first(where: { $0.kind == "task_started" }), let end = finish,
         end.t >= start.t

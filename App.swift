@@ -44,6 +44,20 @@ final class Store: ObservableObject {
   @Published var report: Report?
   @Published var message = "正在读取本地记录"
   var resize: (() -> Void)?
+  var openUsage: (() -> Void)?
+  func breakdown(_ choice: Selection, completion: @escaping (Consumption) -> Void) {
+    let now = report?.now ?? Date().timeIntervalSince1970
+    worker.async { [self] in
+      autoreleasepool {
+        let result = Consumption(now,choice)
+        let history = sleepLedger.history
+        let rest = SleepWindow(spans:(history?.spans ?? []) + sleepLedger.live,
+          estimated: history?.invalid != false || (history?.earliest ?? .infinity) > result.start || !sleepLedger.live.isEmpty)
+        if let index { result.collect(index.files.keys.sorted().compactMap { index.files[$0] },rest) }
+        DispatchQueue.main.async { completion(result) }
+      }
+    }
+  }
   @Published var detail = "" {
     didSet { if oldValue.hasPrefix("row:") != detail.hasPrefix("row:") { resize?() } }
   }
@@ -280,6 +294,7 @@ final class Watch {
     let store = Store(), pop = NSPopover(),
       item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     lazy var watch = Watch(store)
+    lazy var usage = UsageWindow(store)
     var timer: Timer?, expiry: Timer?, monitor: Any?
     let smoke = CommandLine.arguments.contains("--smoke")
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -302,7 +317,11 @@ final class Watch {
         guard let self, self.pop.isShown else { return }
         self.pop.contentSize = NSSize(width: 454, height: self.heightLimit())
       }
-      store.changed = { [weak self] in self?.update() }
+      store.openUsage = { [weak self] in
+        self?.pop.performClose(nil)
+        self?.usage.show()
+      }
+      store.changed = { [weak self] in self?.update(); self?.usage.reload() }
       let nc = NotificationCenter.default
       for event in [
         Notification.Name.NSCalendarDayChanged, Notification.Name.NSSystemTimeZoneDidChange,

@@ -68,6 +68,7 @@ struct Panel: View {
         Text("见微").font(.system(size: 16, weight: .semibold))
         Text("│  CODEX").font(.system(size: 11, weight: .medium)).opacity(0.76)
         Spacer()
+        roundIcon("chart.bar.xaxis", "消耗详情") { store.openUsage?() }
         roundIcon(light ? "moon" : "sun.max", "切换晨光或暮色") { light.toggle() }
         roundIcon("ellipsis", "估算说明") { toggle("quota") }
       }
