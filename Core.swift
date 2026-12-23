@@ -173,8 +173,19 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       let meta = l.foreignTime, meta <= start.t,
       !task.contains(where: { $0.t > e.t || ["task_complete", "turn_aborted"].contains($0.kind) }),
       l.events.filter({ $0.t <= now && $0.turn == e.turn && $0.kind == "task_started" }).count == 1,
-      prior.events.contains(where: { x in x.t < start.t && x.total.map { $0.valid && u.diff($0) == v } == true })
+      let latest = prior.events.lazy.filter({ $0.t < start.t && $0.total != nil }).map({ $0.t }).max()
     else { return false }
+    // Require the source frontier, not just a matching historical prefix.
+    let baseline = u.diff(v)
+    guard baseline.valid else { return false }
+    for x in prior.events where x.t <= start.t {
+      guard let total = x.total else {
+        if x.last != nil { return false }
+        continue
+      }
+      guard total.valid, baseline.diff(total).valid, x.t < start.t,
+        x.t != latest || total == baseline else { return false }
+    }
     for other in logs.values {
       for x in other.events where x.t <= now {
         // A copied cumulative snapshot may acquire a new timestamp and turn.

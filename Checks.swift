@@ -248,6 +248,32 @@ func tests() throws {
     branch.line(Data(#"{"timestamp":"2026-12-23T00:00:00+08:00","type":"session_meta","payload":{"id":"source"}}"#.utf8),expected:"new")
     let first = Event(t:day+3,kind:"token_count",turn:"fresh",model:"gpt-6.3-astra",eid:"unique",total:u(10100,8000,500),last:u(10000,8000,500))
     branch.events = [Event(t:day+2,kind:"task_started",turn:"fresh"),first,first]
+    do {
+      var copy = first
+      copy.t = day + 1.5; copy.turn = "old"; copy.eid = ""
+      var prior = parent
+      prior.events.append(copy)
+      let blocked = run(prior, branch)
+      try check(blocked.all.tokens == 10600 && blocked.foreignTokens == 0 && blocked.skipped == 1,
+        "source already billed the entire first usage")
+      try check(blocked.foreignUSD == 0 && blocked.all.usd == run(prior).all.usd,
+        "copied usage adds no cost")
+      prior.events[1] = token(1.5, "old", 150, 50)
+      let stale = run(prior, branch)
+      try check(stale.foreignTokens == 0 && stale.all.tokens == 150 && stale.skipped == 1,
+        "intermediate source growth invalidates historical match")
+      prior.events.reverse()
+      try check(run(prior, branch).foreignTokens == 0, "source timestamp beats storage order")
+      prior.events.reverse()
+      prior.events[1].t = day + 1
+      let tied = run(prior, branch)
+      try check(tied.foreignTokens == 0 && tied.skipped == 1, "ambiguous source timestamp")
+      prior.events[1].t = day + 2
+      let boundary = run(prior, branch)
+      try check(boundary.foreignTokens == 0 && boundary.skipped == 1, "source change at task boundary")
+      prior.events[1] = token(1.5, "old", 80, 80)
+      try check(run(prior, branch).foreignTokens == 0, "rollback invalidates old baseline")
+    }
     let ok = run(parent,branch)
     try check(ok.foreignTokens == 10500 && ok.foreignUSD == Decimal(39200)/1000000 && ok.all.tokens == 10600 && ok.duplicate == 1,"proven foreign only once")
     try check(run(branch).skipped == 1 && compute([parent,branch],day+2).foreignTokens == 0,"absent source or future")
