@@ -138,7 +138,8 @@ struct Page: Codable, Equatable {
 }
 struct Log: Codable, Equatable {
   var page: Page?, pageInvalid = false
-  fileprivate mutating func oversized(_ env: Envelope, expected: String) {
+  var rawPageOffsets: Bool? = true
+  fileprivate mutating func oversized(_ env: Envelope, expected: String, rawEnd: Int) {
     let data = Data(env.bytes)
     guard !env.failed, !env.quoted, env.arrays == 0,
       let j = (try? JSONSerialization.jsonObject(with: data)) as? J
@@ -168,7 +169,7 @@ struct Log: Codable, Equatable {
       Issue(
         reason: "classified." + label,
         time: (precise.date(from: stamp) ?? simple.date(from: stamp))?.timeIntervalSince1970))
-    line(data, expected: expected)
+    line(data, expected: expected, rawEnd: rawEnd)
   }
   var issues = [Issue](), foreignMeta = 0
   var foreignID: String?, foreignTime: Double?
@@ -178,7 +179,7 @@ struct Log: Codable, Equatable {
   }
   var id = "", fork = "", parent = "", turn = "", model = "", events = [Event](), bad = 0,
     offset = 0, size = 0, stamp = 0.0, edge = Data(), archive = false, origin = false
-  mutating func line(_ data: Data, expected: String) {
+  mutating func line(_ data: Data, expected: String, rawEnd: Int? = nil) {
     guard !data.isEmpty else { return }
     guard let j = (try? JSONSerialization.jsonObject(with: data)) as? J else {
       reject("invalidJSON", prefixTime(data))
@@ -196,7 +197,7 @@ struct Log: Codable, Equatable {
     }
     if let first = page?.first, let count = page?.ends.count {
       if ordinal != first + count { pageInvalid = true }
-      page?.ends.append(offset + data.count + 1)
+      page?.ends.append(rawEnd ?? (offset + data.count + 1))
     }
     if type == "session_meta" {
       let sid = key(p["id"])
@@ -462,6 +463,7 @@ final class Index {
           newPaths[url] = k
           var l = files[k] ?? Log()
           if l.foreignMeta > 0 && l.foreignID == nil { l = Log() }
+          if l.page != nil && l.rawPageOffsets != true { l = Log() }
           if l.size == size && l.stamp == stamp && l.archive == arch {
             next[k] = l
             return
@@ -489,7 +491,8 @@ final class Index {
                 let end = chunk[start...].firstIndex(of: 10) ?? chunk.count
                 if !large && line.count + end - start > 2_097_152 {
                   large = true
-                  skipBody = responseOnly(line)
+                  // Paged responses may put the ordinal after the payload.
+                  skipBody = l.page == nil && responseOnly(line)
                   if !skipBody { envelope.push(line) }
                   line = Data()
                 }
@@ -499,19 +502,16 @@ final class Index {
                   line.append(chunk[start..<end])
                 }
                 if end < chunk.count {
+                  let rawEnd = pos + end + 1
                   if large {
-                    if !skipBody { autoreleasepool { l.oversized(envelope, expected: expected) } }
+                    if !skipBody { autoreleasepool { l.oversized(envelope, expected: expected, rawEnd: rawEnd) } }
                     envelope = Envelope()
                     skipBody = false
-                  } else if !responseOnly(line) {
-                    autoreleasepool { l.line(line, expected: expected) }
+                  } else if l.page != nil || !responseOnly(line) {
+                    autoreleasepool { l.line(line, expected: expected, rawEnd: rawEnd) }
                   }
-                  if let last = l.page?.ends.indices.last, l.page?.ends[last] != pos + end + 1 {
-                    if large && !skipBody && l.page!.ends[last] > l.offset {
-                      l.page!.ends[last] = pos + end + 1
-                    } else { l.pageInvalid = true }
-                  }
-                  l.offset = pos + end + 1
+                  if l.page != nil && l.page?.ends.last != rawEnd { l.pageInvalid = true }
+                  l.offset = rawEnd
                   line.removeAll(keepingCapacity: true)
                   large = false
                 }

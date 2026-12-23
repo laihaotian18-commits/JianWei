@@ -519,6 +519,35 @@ func tests() throws {
     try check(try report(warm) == after && warm.bytes == 0 && report(Index()) == after, "paged cache restart equals rebuild")
     try page(id, 2, base.count - 1).write(to: url(mid), options: .atomic)
     try check(try report(warm).foreignTokens == 0, "changed intermediate offset invalidates cached proof")
+
+    let text = String(repeating: "界", count: 710_000)
+    let projected = try record(2, 1, "compacted", ["message":text])
+    func response(_ n: Int, _ body: String) -> Data {
+      Data("{\"type\":\"response_item\",\"payload\":{\"ordinal\":99,\"text\":\"\(body)\"},\"ordinal\":\(n)}\r\n".utf8)
+    }
+    let big = response(3, text), small = response(4, "short")
+    let prefix = base + projected + big + small
+    try prefix.write(to: url(id), options: .atomic)
+    let edge = try page(id, 5, prefix.count)
+    try edge.write(to: url(mid), options: .atomic)
+    let target = UUID().uuidString.lowercased()
+    let next = try page(mid, 6, edge.count) + record(7, 3, "event_msg", ["type":"task_started", "turn_id":"other"]) + meter(8, 4, "other", 160, 60)
+    try next.write(to: url(target))
+    let scanned = try warm.scan(root)
+    let source = scanned.first { $0.id == id }
+    let ends = [base.count + projected.count, prefix.count - small.count, prefix.count]
+    try check(source?.pageInvalid == false && source?.page?.ends.suffix(3) == ends[...], "raw offsets across projected and response lines")
+    let verified = compute(scanned, now)
+    try check(verified.foreignTokens == 60 && verified.all.tokens == 160, "long response preserves inherited prefix")
+    let restart = try Index(path)
+    try check(try report(restart) == verified && restart.bytes == 0, "raw offsets survive cache restart")
+    let writer = try FileHandle(forWritingTo: url(id)); try writer.seekToEnd()
+    try writer.write(contentsOf: response(5, text)); try writer.close()
+    let extended = try report(restart)
+    try check(try report(Index()) == extended && extended.all == verified.all && extended.foreignTokens == 60
+      && extended.issues.count == verified.issues.count + 1 && extended.gaps == verified.gaps, "long append beyond inherited cutoff")
+    try (base + projected + response(9, text) + small).write(to: url(id), options: .atomic)
+    try check(try report(restart).foreignTokens == 0, "same byte length with wrong response ordinal")
   }
   let tmp = try scratch()
   defer { try? fm.removeItem(at: tmp) }
