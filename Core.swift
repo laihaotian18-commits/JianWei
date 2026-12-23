@@ -57,6 +57,7 @@ struct Forecast: Equatable {
   }
 }
 func predict(_ samples: [Sample], _ spans: [Span], _ now: Double) -> [Forecast] {
+  let windows = union(spans, -.infinity, now)
   let sorted = samples.filter { $0.t <= now }.sorted { $0.t < $1.t }
   guard let pool = sorted.last?.pool else { return [] }
   let recent = Array(sorted.reversed().prefix(while: { $0.pool == pool }).reversed())
@@ -68,6 +69,8 @@ func predict(_ samples: [Sample], _ spans: [Span], _ now: Double) -> [Forecast] 
     var active = 0.0
     var used = 0.0
     var count = 1
+    // Active spans are already unioned. Walk backwards with the sample windows.
+    var cursor = windows.count
     for x in set.dropLast().reversed() {
       guard x.reset == q.reset, x.minutes == q.minutes, x.t >= now - 86400, x.used <= last.used
       else { break }
@@ -75,7 +78,13 @@ func predict(_ samples: [Sample], _ spans: [Span], _ now: Double) -> [Forecast] 
         if last.used != x.used { break }
         continue
       }
-      let d = duration(union(spans, x.t, last.t))
+      while cursor > 0 && windows[cursor - 1].a >= last.t { cursor -= 1 }
+      var first = cursor
+      while first > 0 && windows[first - 1].b > x.t { first -= 1 }
+      var d = 0.0
+      for span in windows[first..<cursor] {
+        d = d + min(last.t, span.b) - max(x.t, span.a)
+      }
       let delta = last.used - x.used
       if d == 0 && delta > 0 || active + d > 7200 { break }
       active += d
@@ -274,7 +283,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   var samples = [Sample]()
   var intervals = [Span]()
   var ids = Set<String>()
-  var prints = Set<Finger>()
+  var prints = [String: Set<Finger>]()
   var turns = [String: Set<String>]()
   func chain(_ id: String, _ parentsOnly: Bool) -> [String] {
     var path = [id]
@@ -290,6 +299,8 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     if a.count == b.count { return a[0] < b[0] }
     return a.count < b.count
   }
+  let roots = Dictionary(grouping: logs.keys, by: { chain($0, true).last! })
+  let ancestors = Set(paths.flatMap { $0.dropFirst() })
   for path in paths {
     let id = path[0]
     let l = logs[id]!
@@ -310,11 +321,15 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       }
     }
     var base: Usage?
-    var tasks = [String: [Event]]()
+    // Keep only timing fields on the hot path; materialize events for proof or detail only.
+    var tasks = [String: [(t: Double, kind: String, index: Int)]]()
     var owned = Set<String>()
+    let shared = (roots[root]?.count ?? 0) > 1
+    let hasChildren = ancestors.contains(id)
     var local = Set<Finger>()
+    local.reserveCapacity(l.events.count)
     var row = r.groups[root] ?? Stats()
-    for e in l.events where e.t <= now {
+    for (index, e) in l.events.enumerated() where e.t <= now {
       let fp = e.total.map { Finger(t: e.t, turn: e.turn, u: $0) }
       let history =
         (!e.turn.isEmpty && inherited.contains(e.turn) && !l.fork.isEmpty)
@@ -327,7 +342,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         }
         continue
       }
-      if !e.turn.isEmpty { owned.insert(e.turn) }
+      if hasChildren && !e.turn.isEmpty { owned.insert(e.turn) }
       if e.kind == "token_count" {
         samples += e.samples
         guard let u = e.total else { continue }
@@ -376,7 +391,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
               r.confirmedToday += 1
               r.confirmedTokensToday += v.n
             }
-          } else if recoverForeign, old == nil, let v = e.last, proven(l, e, u, v, tasks[e.turn] ?? []) {
+          } else if recoverForeign, old == nil, let v = e.last, proven(l, e, u, v, tasks[e.turn]?.map { l.events[$0.index] } ?? []) {
             d = v
             recovered = true
           } else if l.origin, let v = e.last, v.valid, v.n <= u.n, !e.turn.isEmpty,
@@ -401,13 +416,12 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
           }
         }
         guard d.n > 0 else { continue }
-        let identity = root + "|" + e.eid
-        if !e.eid.isEmpty && !ids.insert(identity).inserted {
+        if !e.eid.isEmpty && !ids.insert(root + "|" + e.eid).inserted {
           r.duplicate += 1
           continue
         }
-        if !e.turn.isEmpty
-          && !prints.insert(Finger(t: e.t, turn: root + "|" + e.turn, u: u)).inserted
+        // A single file has already checked this exact fingerprint in local.
+        if shared && !e.turn.isEmpty && !prints[root, default: []].insert(fp).inserted
         {
           r.duplicate += 1
           continue
@@ -434,7 +448,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         row.status = e.kind == "turn_aborted" ? "已中止" : e.kind == "task_complete" ? "已结束" : "最近活跃"
       }
       if !e.turn.isEmpty {
-        tasks[e.turn, default: []].append(e)
+        tasks[e.turn, default: []].append((e.t, e.kind, index))
       } else if e.kind == "task_started" || e.kind == "task_complete" || e.kind == "turn_aborted" {
         r.gap(e.t, "missingTurn")
       }
@@ -444,7 +458,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       let sorted = task.sorted { $0.t < $1.t }
       guard let last = sorted.last, last.t >= lower else { continue }
       let spanStart = row.spans.count
-      defer { detail?.recordTime(id, sorted, row.spans.dropFirst(spanStart)) }
+      defer { detail?.recordTime(id, sorted.map { l.events[$0.index] }, row.spans.dropFirst(spanStart)) }
       let finish = sorted.last(where: { ["task_complete", "turn_aborted"].contains($0.kind) })
       if let start = sorted.first(where: { $0.kind == "task_started" }), let end = finish,
         end.t >= start.t
