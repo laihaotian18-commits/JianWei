@@ -234,7 +234,11 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       for x in other.events where x.t <= now {
         // A copied cumulative snapshot may acquire a new timestamp and turn.
         // Block speculative recovery only; independent metered turns are not duplicates.
-        if other.id != l.id && (x.turn == e.turn || x.total == u) { return false }
+        if other.id != l.id {
+          // A verified page can share turn markers, never another meter for that turn.
+          if x.total == u { return false }
+          if x.turn == e.turn && (l.page == nil || x.total != nil || x.last != nil) { return false }
+        }
         if other.id == l.id && x.t == e.t {
           var same = x; same.ordinal = e.ordinal
           if same == e { continue }
@@ -323,6 +327,13 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         }
         if old == nil || d.n < 0 {
           if u.n == 0 { continue }
+          if old == nil, !l.origin, l.foreignMeta == 1, let owner = l.foreignID,
+            !owner.isEmpty, owner != l.id, let meta = l.foreignTime, meta <= e.t,
+            l.page != nil, prefix(l, e.t, u) {
+            // A replacement can repeat the retained total with a stale last usage.
+            r.zero += 1
+            continue
+          }
           if old == nil && l.origin && e.last?.n == u.n
             && (l.fork.isEmpty
               || (!e.turn.isEmpty && logs[l.fork] != nil && !inherited.contains(e.turn)))

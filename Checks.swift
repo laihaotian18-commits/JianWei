@@ -283,6 +283,19 @@ func tests() throws {
       leaf.page = Page(first: 2, fork: "", cutoff: nil, source: "source", end: 2, bytes: 80, ends: [20, 50, 100, 150])
       for i in leaf.events.indices { leaf.events[i].ordinal = 3 + i }
       try check(run(source, leaf).foreignTokens == 10500, "explicit retained prefix excludes discarded suffix")
+      let marker = log("marker", [Event(t: day + 1, kind: "task_started", turn: "fresh")])
+      try check(run(source, leaf, marker).foreignTokens == 10500, "shared marker without usage")
+      var peer = marker; peer.events.append(token(1.2, "fresh", 23, 23))
+      try check(run(source, leaf, peer).skipped == 1, "shared metered turn stays unresolved")
+      var replay = first; replay.turn = "other"; replay.eid = ""; replay.t = day + 1.4
+      peer.events = [replay]
+      try check(run(source, leaf, peer).foreignTokens == 0, "retimed page replay")
+      var flat = leaf; flat.events[1].total = u(100); flat.events.removeLast()
+      let zero = run(source, flat)
+      try check(zero.zero == 1 && zero.gaps == 0 && zero.all.tokens == 150 && zero.all.usd == run(source).all.usd,
+        "same complete cumulative vector adds nothing despite stale last")
+      flat.events[1].total = u(100, 1)
+      try check(run(source, flat).skipped == 1, "equal count with changed cache is not zero proof")
       var invalid = leaf; invalid.page = Page(first: 3, fork: "", cutoff: nil, source: "source", end: 3, bytes: 130)
       try check(run(source, invalid).foreignTokens == 0, "included newer vector blocks stale recovery")
       invalid.page = Page(first: 2, fork: "", cutoff: nil, source: "source", end: 2, bytes: 79)
@@ -303,6 +316,11 @@ func tests() throws {
       var deep = fork; deep.fork = middle.id; deep.events = []
       deep.page = Page(first: 3, fork: middle.id, cutoff: 3, source: middle.id, end: 3, bytes: 30)
       try check(run(source, middle, deep, nested).confirmed == 1, "multi-hop prefix proof")
+      var unrelated = middle
+      unrelated.page = Page(first: 2, fork: "other", cutoff: 2, source: "source", end: 2, bytes: 80)
+      let disputed = run(source, unrelated, deep, nested)
+      try check(disputed.retained == 1 && disputed.confirmed == 0 && disputed.all.tokens == run(source, middle, deep, nested).all.tokens,
+        "conflicting parent cannot confirm or rebill retained usage")
       middle.pageInvalid = true
       try check(run(source, middle, deep, nested).retained == 1, "broken intermediate hop")
       fork.page = Page(first: 2, fork: "source", cutoff: 1, source: "source", end: 2, bytes: 80)
@@ -462,6 +480,46 @@ func tests() throws {
   changed[2].reset += 100
   try check(predict(changed, sp, now)[0].rate == nil, "new cycle")
   try check(predict(qs, [], now)[0].seconds == nil, "remote")
+  do {
+    let root = try scratch()
+    defer { try? fm.removeItem(at: root) }
+    let folder = root.appendingPathComponent("sessions")
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    let id = UUID().uuidString.lowercased(), mid = UUID().uuidString.lowercased()
+    func url(_ key: String) -> URL { folder.appendingPathComponent("rollout-\(key).jsonl") }
+    func record(_ i: Int, _ sec: Int, _ type: String, _ payload: J) throws -> Data {
+      let obj: J = ["ordinal": i, "timestamp": simple.string(from: Date(timeIntervalSince1970: day + Double(sec))),
+        "type": type, "payload": payload]
+      return try JSONSerialization.data(withJSONObject: obj) + Data([10])
+    }
+    func meter(_ i: Int, _ sec: Int, _ turn: String, _ total: Int, _ delta: Int) throws -> Data {
+      func usage(_ n: Int) -> J { ["total_tokens": n, "input_tokens": n, "cached_input_tokens": 0, "output_tokens": 0] }
+      return try record(i, sec, "event_msg", ["type":"token_count", "turn_id":turn,
+        "info":["total_token_usage":usage(total), "last_token_usage":usage(delta)]])
+    }
+    func page(_ source: String, _ end: Int, _ bytes: Int) throws -> Data {
+      try record(end, 2, "session_meta", ["id":id, "history_base":["thread_id":source,
+        "end_ordinal_exclusive":end, "end_byte_offset":bytes]])
+    }
+    let base = try record(0, 0, "session_meta", ["id":id]) + meter(1, 1, "old", 100, 100)
+    let empty = try page(id, 2, base.count)
+    let child = try page(mid, 3, empty.count) + record(4, 3, "event_msg", ["type":"task_started", "turn_id":"fresh"]) + meter(5, 4, "fresh", 140, 40)
+    try base.write(to: url(id)); try empty.write(to: url(mid)); try child.write(to: url(UUID().uuidString.lowercased()))
+    let path = root.appendingPathComponent("index.sqlite").path
+    let live = try Index(path)
+    func report(_ index: Index) throws -> Report { compute(try index.scan(root), now) }
+    let cold = try report(live)
+    try check(cold.all.tokens == 140 && cold.foreignTokens == 40, "two page chain through empty segment")
+    let append = try meter(2, 6, "later", 115, 15)
+    let handle = try FileHandle(forWritingTo: url(id)); try handle.seekToEnd()
+    try handle.write(contentsOf: append); try handle.close()
+    let after = try report(live)
+    try check(after.all.tokens == 155 && after.foreignTokens == 40 && live.bytes == append.count, "append beyond prefix")
+    let warm = try Index(path)
+    try check(try report(warm) == after && warm.bytes == 0 && report(Index()) == after, "paged cache restart equals rebuild")
+    try page(id, 2, base.count - 1).write(to: url(mid), options: .atomic)
+    try check(try report(warm).foreignTokens == 0, "changed intermediate offset invalidates cached proof")
+  }
   let tmp = try scratch()
   defer { try? fm.removeItem(at: tmp) }
   let dir = tmp.appendingPathComponent("sessions")
