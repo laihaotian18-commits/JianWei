@@ -72,6 +72,52 @@
           watch.events, "ticks", watch.ticks)
         return
       }
+      if CommandLine.arguments.contains("--latency") {
+        // Appends with FSEvents suppressed; publication is the UI data source update.
+        watch.suppressEventRefresh = true
+        var publishedAt = [Int: Double]()
+        store.changed = { [weak store] in
+          let end = now()
+          published = store?.report?.all.tokens ?? -2
+          if published > 0, publishedAt[published] == nil { publishedAt[published] = end }
+        }
+        var current = 0
+        func phase(_ name: String, _ count: Int, visible: Bool, interval: Double) throws {
+          watch.visible = visible
+          RunLoop.main.run(until: Date().addingTimeInterval(interval + 0.3))
+          var samples = [Double]()
+          for i in 0..<count {
+            let target = current + 1
+            let offset = ((Double(i) + 0.5) / Double(count)) * interval * 0.9 + 0.05
+            RunLoop.main.run(until: Date().addingTimeInterval(offset))
+            let stamp = simple.string(from: Date())
+            let data = Data(
+              "{\"timestamp\":\"\(stamp)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"turn_id\":\"t\",\"info\":{\"total_token_usage\":{\"total_tokens\":\(target)},\"last_token_usage\":{\"total_tokens\":1}}}}\n"
+                .utf8)
+            let start = now()
+            try f.write(contentsOf: data)
+            bytes += data.count
+            try wait(target)
+            guard let shown = publishedAt[target] else { throw Failure.check }
+            samples.append((shown - start) * 1000)
+            current = target
+            guard bytes == store.scanned, cache.inventories == 1 else {
+              print("latency invariant failure", bytes, store.scanned, cache.inventories)
+              throw Failure.check
+            }
+          }
+          let a = samples.sorted()
+          let p95 = a[Int(ceil(Double(a.count) * 0.95)) - 1]
+          print(
+            "PASS latency", name, "n", a.count, "median_ms", (a[(a.count - 1) / 2] + a[a.count / 2]) / 2,
+            "p95_ms", p95, "max_ms", a.last!, "interval_s", interval, "events", watch.events,
+            "ticks", watch.ticks)
+          fflush(stdout)
+        }
+        try phase("closed", 20, visible: false, interval: 5)
+        try phase("visible", 20, visible: true, interval: 2)
+        return
+      }
       // Keep the real stream running, but never let a callback rescue a broken timer.
       let silent = CommandLine.arguments.contains("--silent")
       watch.suppressEventRefresh = silent
