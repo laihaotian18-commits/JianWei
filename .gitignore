@@ -17,3 +17,5 @@
 !/Info.plist
 !/measure.py
 !/build.sh
+!/Throttle.swift
+!/ThrottleChecks.swift

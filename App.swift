@@ -302,6 +302,10 @@ final class Watch {
 #elseif !WATCHCHECK
   @main final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     static func main() {
+      if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--jianwei-hook" {
+        Throttle.handle(CommandLine.arguments[2])
+        return
+      }
       let ns = NSApplication.shared
       let delegate = App()
       ns.setActivationPolicy(.accessory)
@@ -315,6 +319,7 @@ final class Watch {
     var timer: Timer?, expiry: Timer?, monitor: Any?
     let smoke = CommandLine.arguments.contains("--smoke")
     func applicationDidFinishLaunching(_ notification: Notification) {
+      if CommandLine.arguments.count == 1 && throttle.pending { toggleThrottle() }
       let button = item.button!
       button.image = NSImage(systemSymbolName: "mountain.2", accessibilityDescription: "见微")
       button.imagePosition = .imageLeading
@@ -407,6 +412,7 @@ final class Watch {
         pop.close()
         let menu = NSMenu()
         for (label, act) in [
+          (throttle.pending || throttle.active ? "关闭智能节流并恢复配置" : "开启智能节流（试验）", #selector(toggleThrottle)),
           ("统计说明", #selector(help)), ("汇率设置", #selector(settings)), ("退出见微", #selector(quit)),
         ] { menu.addItem(withTitle: label, action: act, keyEquivalent: "").target = self }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height), in: b)
@@ -414,6 +420,27 @@ final class Watch {
         pop.close()
       } else {
         show("")
+      }
+    }
+    let throttle = Throttle(Throttle.home)
+    @objc func toggleThrottle() {
+      let alert = NSAlert()
+      do {
+        if throttle.pending || throttle.active {
+          try throttle.disable()
+          return
+        }
+        alert.messageText = "开启智能节流？"
+        alert.informativeText = "在用户级 hooks.json 添加规则，作用于所有项目。仅对单独的 git status 返回 allow 并改用 git status -sb，可能省略合并提示。请在 Codex 中审核信任后新开会话。关闭或正常退出时移除规则。"
+        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:"添加规则")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        try throttle.enable(executable:Bundle.main.executableURL!.path)
+      } catch {
+        let warning = NSAlert()
+        warning.messageText = "节流配置操作未完成"
+        warning.informativeText = "请检查 hooks.json 与同目录的 .jianwei-hook-backup，关闭其他见微实例后重试。"
+        warning.runModal()
       }
     }
     @objc func quit() { NSApp.terminate(nil) }
@@ -438,6 +465,7 @@ final class Watch {
       pop.contentViewController = nil
     }
     func applicationWillTerminate(_ notification: Notification) {
+      if throttle.active { toggleThrottle() }
       watch.stop()
     }
   }

@@ -70,3 +70,11 @@ zsh build.sh watch --latency
 - [RTK 的 Codex CLI 说明](https://github.com/rtk-ai/rtk/blob/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa/hooks/codex/README.md)明确支持执行前重写命令。[Codex 官方说明](https://developers.openai.com/codex/hooks/)提供桌面钩子审核入口，但不能由此推定每个桌面版本和执行环境均能运行 RTK。未测试实际接入。
 - [统计导出结构](https://github.com/rtk-ai/rtk/blob/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa/src/analytics/gain.rs#L1703)：`rtk gain --format json` 取 `summary`，`--all` 另含日、周、月，不能跨粒度累加。只考虑命令数与输入、输出、节省的汇总估值；无数据、格式不符或范围不明不显示为零。全局统计不能直接归属 Codex 或某一轮次。
 - 命令输出按字节数约除以四估算，并非服务端用量；不能抵扣实测 Token、额度或 API 等价费用，更不能作为账单。命令历史、工作路径及原始输出可能敏感，不读取历史、不上传原文。过滤会缩短差异上下文、折叠测试日志或截断匹配行，核账与验收须看未过滤输出。
+
+### 智能节流试验
+
+默认关闭。右键菜单栏图标选择开启，确认后会向用户级 hooks.json 添加 Bash PreToolUse 规则，影响使用此配置的所有项目。请先在 Codex 中审核规则并按需信任，再新开会话验证。菜单仅反映本地配置状态。
+
+参考 [RTK 的 Codex 接入](https://github.com/rtk-ai/rtk/tree/v1.4.0/hooks/codex)，当前无需安装 RTK。只对完全匹配的 git status 返回 allow 并替换为 git status -sb。短格式可能缺少合并、变基等提示，排障时请关闭。复合命令、测试、日志和差异不改写。
+
+关闭或正常退出移除规则。强制退出会释放运行锁，下次正常启动尝试清理。卸载前请关闭并确认已恢复。若恢复出错，请保留同目录 .jianwei-hook-backup，检查 hooks.json 中带 --jianwei-hook 的见微项，不要用旧配置覆盖新改动。备份包含原配置，请勿上传。不会清除 Codex 自行保存的信任记录。
