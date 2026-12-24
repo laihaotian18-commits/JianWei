@@ -2,6 +2,7 @@
   import SwiftUI
   // Standalone fixture; intentionally linked without App.swift or any directory watcher.
   final class Store: ObservableObject {
+    var openSavings: (() -> Void)?
     var openUsage: (() -> Void)?
     var checked = priceStart + 36068
     @Published var detail = ""

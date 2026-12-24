@@ -18,7 +18,13 @@ if [[ ${1:-} == layout ]]; then
   Release/layout-check
   exit 0
 fi
-swiftc -swift-version 5 Throttle.swift ThrottleChecks.swift -o Release/throttle-check
+if [[ ${1:-} == savings-layout ]]; then
+  swiftc -swift-version 5 -D SAVINGS_LAYOUT Index.swift Sleep.swift Core.swift Consumption.swift Mountain.swift Throttle.swift Savings.swift SavingsView.swift SavingsLayoutChecks.swift -o Release/savings-layout
+  exec Release/savings-layout
+fi
+swiftc -swift-version 5 Throttle.swift Savings.swift SavingsChecks.swift -o Release/savings-check
+Release/savings-check
+swiftc -swift-version 5 Throttle.swift Savings.swift ThrottleChecks.swift -o Release/throttle-check
 Release/throttle-check
 swiftc $flags -D CHECKS Index.swift Sleep.swift Core.swift Consumption.swift Checks.swift -o Release/check
 Release/check
@@ -27,7 +33,7 @@ app=Release/见微.app
 [[ ! -L "$app" && ! -L "$app/Contents" && ! -L "$app/Contents/MacOS" ]] || exit 2
 mkdir -p "$app/Contents/MacOS"
 cp Info.plist "$app/Contents/Info.plist"
-swiftc $flags Index.swift Sleep.swift Core.swift Consumption.swift Mountain.swift Panel.swift ConsumptionView.swift Throttle.swift App.swift -o "$app/Contents/MacOS/Jianwei"
+swiftc $flags Index.swift Sleep.swift Core.swift Consumption.swift Mountain.swift Panel.swift ConsumptionView.swift Throttle.swift Savings.swift SavingsView.swift App.swift -o "$app/Contents/MacOS/Jianwei"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 du -sh "$app"

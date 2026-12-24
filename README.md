@@ -35,6 +35,7 @@ open Release/见微.app
 ```sh
 zsh build.sh test
 zsh build.sh layout
+zsh build.sh savings-layout
 zsh build.sh watch --burst
 zsh build.sh watch --latency
 ```
@@ -63,18 +64,23 @@ zsh build.sh watch --latency
 
 回退页与分页父链：Codex 回退后会把同一逻辑会话拆成 `<thread>_<rollout>.jsonl` 等多个分页，后页的 `history_base` 指向此前页的序号与字节边界并回退可见上下文，但不代表已消耗调用退费。见微参考 AgentsView 按文件名前段线程 UUID 与 `history_base` 续接关系识别回退页归属的思路，但合并前还要求同会话分页形成唯一线性链、序号与字节边界吻合，且最早一页的前缀能由同会话压缩归档证明；合并时保留各页去重后的全部计量事件，不按切点丢弃被回退尾部已产生的用量，只有同事件重复或累计零增量不重复计费。新页从较早基线重启时按经过验证的页切点（`history_base` 序号与字节边界；同线程切点先在该页之前的已验证分页中直接取 `ordinal < end` 的最后一条有效累计，缺少时才回退同会话前缀或压缩根证明）重建新页基线，字节边界比较严格要求切点起点大于前页起点并做溢出保护；不沿用被回退尾部的累计值，也不按时间戳拼接。首笔增量相对该切点基线计算，正差按 confirmed 计入、零差记零增量、负差按 rollback 拒绝且不扣减，切点证明缺失或无效时不确认并保留缺口，不猜算，也不静默扣除。合并分页时页序号（`pageIndex`）与事件下标（`eventIndex`）分开使用，页切点记录只按事件下标定位。证据缺失或边界冲突时不合并。
 
-## RTK 可行性核验（未集成）
+## 智能节流与节省量统计
 
-仅评估 [rtk-ai/rtk](https://github.com/rtk-ai/rtk/tree/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa) 现有工具。纯开源版 CLI 和命令过滤器为 Apache-2.0；默认版另含 BUSL-1.1 引擎，代理亦为 BUSL-1.1。见微不捆绑、不安装、不启用钩子或代理，也不修改 Codex 配置。
+点击主面板的叶子或右键菜单栏图标，选择「节省量统计」。支持今日、近 7 天、近 30 天和累计。**默认关闭**。确认开启后，见微在用户级 `hooks.json` 追加一个 Bash PreToolUse 规则。它影响该 Codex 主目录的所有项目。请在 Codex 中审核并信任规则，再新开会话。界面的「已配置」只说明本地配置已写入，不代表 Codex 已信任或运行过规则。
 
-- [RTK 的 Codex CLI 说明](https://github.com/rtk-ai/rtk/blob/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa/hooks/codex/README.md)明确支持执行前重写命令。[Codex 官方说明](https://developers.openai.com/codex/hooks/)提供桌面钩子审核入口，但不能由此推定每个桌面版本和执行环境均能运行 RTK。未测试实际接入。
-- [统计导出结构](https://github.com/rtk-ai/rtk/blob/a73d9bb7546d175c1fcf2cf3bc9a0dd3e1bd6caa/src/analytics/gain.rs#L1703)：`rtk gain --format json` 取 `summary`，`--all` 另含日、周、月，不能跨粒度累加。只考虑命令数与输入、输出、节省的汇总估值；无数据、格式不符或范围不明不显示为零。全局统计不能直接归属 Codex 或某一轮次。
-- 命令输出按字节数约除以四估算，并非服务端用量；不能抵扣实测 Token、额度或 API 等价费用，更不能作为账单。命令历史、工作路径及原始输出可能敏感，不读取历史、不上传原文。过滤会缩短差异上下文、折叠测试日志或截断匹配行，核账与验收须看未过滤输出。
+接入方式参考 [RTK Codex Hook](https://github.com/rtk-ai/rtk/tree/v1.4.0/hooks/codex)，统计维度参考 [RTK Gain](https://github.com/rtk-ai/rtk/blob/v1.4.0/src/analytics/gain.rs)，未捆绑或安装 RTK。按 [Codex Hooks 协议](https://developers.openai.com/codex/hooks/)对匹配的单条命令返回 `allow` 和 `updatedInput`。见微通过本机 PATH 启动对应可执行文件一次，不解析自定义 shell 函数或别名。若依赖这类功能，请保持关闭。
 
-### 智能节流试验
+| 命令示例 | 可能精简的内容 |
+| --- | --- |
+| `git status` | 普通仓库根目录下缩写状态，省略部分英文操作提示。保留分区和分支信息，遇到合并、变基等状态跳过 |
+| `git diff --stat`、`git diff --cached --stat`、`git diff --staged --stat` | 文件统计的对齐空格，保留文件、行数与增删图 |
+| `ls -la`、`ls -lh src` | 长列表中一致的属主和组只显示一次。仅接受一个可选的简单路径 |
+| `pytest -v`、`python3 -m pytest -vv` | 去除通过行的进度列，保留测试名和通过标识 |
+| `python3 -m unittest -v`、`python -m unittest discover -v` | 合并重复的通过用例名，保留完整限定名 |
+| `swift test`、`go test -v ./...` | 合并可配对的开始、通过行，保留耗时和诊断 |
 
-默认关闭。右键菜单栏图标选择开启，确认后会向用户级 hooks.json 添加 Bash PreToolUse 规则，影响使用此配置的所有项目。请先在 Codex 中审核规则并按需信任，再新开会话验证。菜单仅反映本地配置状态。
+精确范围见 [Savings.swift](Savings.swift)。复合命令、管道、重定向、源码差异和未列入的参数不改写。交互终端跳过精简。普通命令合并标准输出与错误流，最多缓冲 256 KiB 或 5 秒。超限时转为原样输出。非零退出、二进制、含 ANSI 控制码等情况不精简。Codex 仍可能按自身限制截断内容。如需查看原始输出，可关闭后重新运行。
 
-参考 [RTK 的 Codex 接入](https://github.com/rtk-ai/rtk/tree/v1.4.0/hooks/codex)，当前无需安装 RTK。仅在普通 Git 仓库根目录对完全匹配的 git status 返回 allow 并替换为 git status -sb。检测到合并、变基、二分查找等状态时保留完整输出。短格式仍会省略操作建议，排障时请关闭。复合命令、测试、日志和差异不改写。
+**统计口径**　只对确实精简并成功记账的输出按本地日期和命令类别汇总。字节数实测，Token 由轻量词法规则和典型输出估算。百分比按总量加权。未计入会话历史、缓存、推理、命令包装和额外轮次，不能折算账单、额度或整场任务的节省比例。窗口可见时约 5 秒刷新一次。仅在本机 `~/Library/Application Support/local.qike.skyline/Savings/days.json` 保存汇总，不保存路径、命令正文或输出内容。执行环境不可写或使用不同 HOME 时，面板可能缺少该次数据。
 
-关闭或正常退出移除规则。强制退出会释放运行锁，下次正常启动尝试清理。卸载前请关闭并确认已恢复。若恢复出错，请保留同目录 .jianwei-hook-backup，检查 hooks.json 中带 --jianwei-hook 的见微项，不要用旧配置覆盖新改动。备份包含原配置，请勿上传。不会清除 Codex 自行保存的信任记录。
+**关闭与恢复**　正常关闭或退出会移除见微规则。若配置未被他人改动，原样恢复文件内容和 POSIX 权限。若中途有编辑，只移除可确认的见微规则，避免并行编辑配置。强制退出释放运行锁，新命令不再改写，下次正常启动尝试清理。卸载前请关闭并确认恢复。若提示待恢复，先退出其他见微实例，检查同目录的 `.jianwei-hook-backup` 与 `hooks.json`，再重试。备份含原配置，请勿上传。见微不修改 `config.toml`，不清除 Codex 自行保存的信任记录。

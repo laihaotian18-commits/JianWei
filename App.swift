@@ -46,6 +46,7 @@ final class Store: ObservableObject {
   var message: String { readState.text }
   var resize: (() -> Void)?
   var openUsage: (() -> Void)?
+  var openSavings: (() -> Void)?
   func breakdown(_ choice: Selection, completion: @escaping (Consumption) -> Void) {
     let now = report?.now ?? Date().timeIntervalSince1970
     worker.async { [self] in
@@ -306,6 +307,9 @@ final class Watch {
         Throttle.handle(CommandLine.arguments[2])
         return
       }
+      if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--jianwei-run" {
+        Savings.run(CommandLine.arguments[2])
+      }
       let ns = NSApplication.shared
       let delegate = App()
       ns.setActivationPolicy(.accessory)
@@ -316,6 +320,7 @@ final class Watch {
       item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     lazy var watch = Watch(store)
     lazy var usage = UsageWindow(store)
+    lazy var savings = SavingsWindow(throttle: throttle) { [weak self] in self?.toggleThrottle() }
     var timer: Timer?, expiry: Timer?, monitor: Any?
     let smoke = CommandLine.arguments.contains("--smoke")
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -339,6 +344,7 @@ final class Watch {
         guard let self, self.pop.isShown else { return }
         self.pop.contentSize = NSSize(width: 454, height: self.heightLimit())
       }
+      store.openSavings = { [weak self] in self?.showSavings() }
       store.openUsage = { [weak self] in
         self?.pop.performClose(nil)
         self?.usage.show()
@@ -412,6 +418,7 @@ final class Watch {
         pop.close()
         let menu = NSMenu()
         for (label, act) in [
+          ("节省量统计…", #selector(showSavings)),
           (throttle.pending || throttle.active ? "关闭智能节流并恢复配置" : "开启智能节流（试验）", #selector(toggleThrottle)),
           ("统计说明", #selector(help)), ("汇率设置", #selector(settings)), ("退出见微", #selector(quit)),
         ] { menu.addItem(withTitle: label, action: act, keyEquivalent: "").target = self }
@@ -422,8 +429,13 @@ final class Watch {
         show("")
       }
     }
+    @objc func showSavings() {
+      pop.performClose(nil)
+      savings.show()
+    }
     let throttle = Throttle(Throttle.home)
     @objc func toggleThrottle() {
+      defer { savings.reload() }
       let alert = NSAlert()
       do {
         if throttle.pending || throttle.active {
@@ -431,7 +443,7 @@ final class Watch {
           return
         }
         alert.messageText = "开启智能节流？"
-        alert.informativeText = "在用户级 hooks.json 添加规则，作用于所有项目。仅在普通仓库根目录对单独的 git status 返回 allow 并改用 git status -sb，会省略操作建议。请在 Codex 中审核信任后新开会话。关闭或正常退出时移除规则。"
+        alert.informativeText = "在用户级 hooks.json 添加规则，作用于所有项目。匹配的 Git 状态、差异统计、ls 长列表及 Python、Swift、Go 测试命令将返回 allow，交由见微在原执行环境运行一次。精简成功输出，省略部分提示。请在 Codex 中审核信任后新开会话。关闭或正常退出时移除规则。"
         alert.addButton(withTitle:"取消")
         alert.addButton(withTitle:"添加规则")
         guard alert.runModal() == .alertSecondButtonReturn else { return }

@@ -19,3 +19,7 @@
 !/build.sh
 !/Throttle.swift
 !/ThrottleChecks.swift
+!/Savings.swift
+!/SavingsChecks.swift
+!/SavingsView.swift
+!/SavingsLayoutChecks.swift
