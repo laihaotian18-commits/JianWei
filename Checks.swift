@@ -924,7 +924,9 @@ func tests() throws {
     }
     // Revert pages are named <thread>_<rollout>. A compressed root proves the first
     // history_base; later pages chain by physical rollout id without refunding a repeated tail.
-    func populate(_ dir: URL, boundary: Bool = true, proof: Bool = true, zstd: String) throws {
+    func populate(_ dir: URL, boundary: Bool = true, proof: Bool = true,
+                  tail: (Int, Int) = (150, 50), restart: (Int, Int) = (170, 20),
+                  zstd: String) throws {
       let arch = dir.appendingPathComponent("archived_sessions")
       try fm.createDirectory(at: arch, withIntermediateDirectories: true)
       try fm.createDirectory(at: dir.appendingPathComponent("sessions"), withIntermediateDirectories: true)
@@ -939,11 +941,11 @@ func tests() throws {
         + record(4, 4, "event_msg", ["type": "task_started", "turn_id": "a"])
         + meter(5, 5, "a", 150, 50)
       let cut = head.count
-      try (head + meter(6, 6, "a", 150, 50)).write(
+      try (head + meter(6, 6, "a", tail.0, tail.1)).write(
         to: arch.appendingPathComponent("rollout-2026-12-16T17-23-43-\(P)_\(R1).jsonl"))
       try (try record(6, 7, "session_meta", ["id": P, "history_base": ["thread_id": R1,
           "end_ordinal_exclusive": 6, "end_byte_offset": cut]])
-        + meter(7, 8, "a", 170, 20)
+        + meter(7, 8, "a", restart.0, restart.1)
         + record(8, 9, "event_msg", ["type": "task_complete", "turn_id": "a"])).write(
         to: arch.appendingPathComponent("rollout-2026-12-17T01-00-00-\(P)_\(R2).jsonl"))
       try (try record(6, 10, "session_meta", ["id": C, "forked_from_id": P,
@@ -969,11 +971,11 @@ func tests() throws {
         "revert page identity uses leading thread UUID")
       let report = compute(logs, now)
       try check(
-        report.gaps == 0 && report.skipped == 0 && report.retained == 0 && report.confirmed == 2
-          && report.confirmedToday == 2 && report.confirmedTokensToday == 80
+        report.gaps == 0 && report.skipped == 0 && report.retained == 0 && report.confirmed == 3
+          && report.confirmedToday == 3 && report.confirmedTokensToday == 100 && report.zero == 1
           && report.all.tokens == 100 && report.groups[P]?.tokens == 70
           && report.groups[C]?.tokens == 30 && report.foreignTokens == 0,
-        "revert chain ignores repeated tail snapshot and confirms prefix once")
+        "revert chain ignores repeated tail snapshot and confirms verified cut baseline")
       let warm = try Index(cache)
       try check(
         try compute(warm.scan(root), now) == report && warm.bytes == 0 && warm.decodes == 0,
@@ -1009,6 +1011,49 @@ func tests() throws {
           && missing.issues.map(\.reason) == ["firstRetainLast", "firstRetainLast"]
           && !missing.issues.contains { $0.reason == "pendingForkParent" },
         "missing compressed root keeps retained gaps and resolves parent")
+      func revertCase(
+        _ tail: (Int, Int), _ restart: (Int, Int), _ label: String, tokens: Int,
+        confirmed: Int, todayTokens: Int, zero: Int = 0, skipped: Int = 0, retained: Int = 0,
+        reasons: [String] = []
+      ) throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try populate(dir, tail: tail, restart: restart, zstd: zstd)
+        let r = compute(try Index().scan(dir), now)
+        try check(
+          r.all.tokens == tokens && r.groups[P]?.tokens == tokens - 30
+            && r.groups[C]?.tokens == 30 && r.confirmed == confirmed
+            && r.confirmedToday == confirmed && r.confirmedTokensToday == todayTokens
+            && r.zero == zero && r.skipped == skipped && r.retained == retained
+            && r.gaps == skipped + retained && r.issues.map(\.reason) == reasons
+            && r.foreignTokens == 0 && r.duplicate == 0, label)
+      }
+      // Self-consistent rewound tail 150 -> 160(+10), new page restarts at the
+      // verified cut baseline 150 -> 170(+20); both calls stay billed and the
+      // new page delta is 20, not 170-160 = 10.
+      try revertCase(
+        (160, 10), (170, 20), "cut baseline rebuilds later page delta instead of time splice",
+        tokens: 110, confirmed: 3, todayTokens: 100)
+      // Zero cumulative difference at the verified cut is a zero increment, not
+      // a gap and not a confirmation, and never subtracts from the rewound tail.
+      try revertCase(
+        (160, 10), (150, 20), "zero cut difference records zero without confirmation",
+        tokens: 90, confirmed: 2, todayTokens: 80, zero: 1)
+      // Negative cumulative difference is rejected as rollback, never subtracted
+      // and never confirmed against the prior page's total.
+      try revertCase(
+        (160, 10), (140, 20), "negative cut difference is rejected without subtraction",
+        tokens: 90, confirmed: 2, todayTokens: 80, skipped: 1, reasons: ["rollback"])
+      // The verified cut baseline, not last_usage's implied start, defines the
+      // delta when the new page's last window overlaps the cut.
+      try revertCase(
+        (160, 10), (160, 30), "cut baseline wins over lower implied start",
+        tokens: 100, confirmed: 3, todayTokens: 90)
+      // Positive difference above the cut baseline is confirmed from cumulative
+      // totals; unknown request split stays unpriced rather than guessed.
+      try revertCase(
+        (160, 10), (200, 20), "positive cut difference counts cumulative increase once",
+        tokens: 140, confirmed: 3, todayTokens: 130)
     } else { print("SKIP revert-page fixtures: zstd unavailable") }
   }
   do {
@@ -1151,6 +1196,65 @@ func tests() throws {
         && reset.confirmed == 2 && reset.confirmedTokensToday == 700
         && reset.gaps == 0 && reset.retained == 0 && reset.skipped == 0 && reset.duplicate == 0,
       "new page baseline resets above rewound tail total without dropping tail calls")
+    // A structurally linked page chain without any metered snapshot before the
+    // cut cannot prove a cut baseline: refuse confirmation and keep gaps.
+    let M = UUID().uuidString.lowercased()
+    var bare = Log(id: M, origin: true)
+    bare.rollout = "bareA"
+    bare.offset = 30
+    bare.page = Page(first: 5, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [10, 20, 30])
+    bare.events = [
+      Event(t: day + 4, kind: "task_started", turn: "x", ordinal: 6),
+      metered(5, "x", 160, 10, 7),
+    ]
+    var later = Log(id: M, origin: true)
+    later.rollout = "bareB"
+    later.offset = 50
+    later.page = Page(first: 7, fork: "", cutoff: nil, source: "bareA", end: 7, bytes: 20,
+      ends: [40, 50])
+    later.events = [metered(6, "x", 170, 20, 8)]
+    let unprovenCut = compute([bare, later], now)
+    try check(
+      unprovenCut.all.tokens == 30 && unprovenCut.confirmed == 0
+        && unprovenCut.retained == 2 && unprovenCut.skipped == 0 && unprovenCut.gaps == 2
+        && unprovenCut.issues.map(\.reason) == ["firstRetainLast", "firstRetainLast"],
+      "missing cut snapshot refuses confirmation and keeps retained gaps")
+    // Verified page order, not timestamp order, owns each cumulative sequence:
+    // the rewound tail occurs later in time than the next page's first request.
+    let P3 = UUID().uuidString.lowercased()
+    var proof3 = Log(id: P3, origin: true)
+    proof3.proofStamp = "rootProof3"
+    proof3.page = Page(first: 0, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [10, 20, 36])
+    proof3.events = [metered(2, "root", 100, 100, 2)]
+    var old3 = Log(id: P3, origin: true)
+    old3.rollout = "rolloutE"
+    old3.offset = 60
+    old3.page = Page(first: 3, fork: "", cutoff: nil, source: P3, end: 3, bytes: 36,
+      ends: [12, 24, 36, 48, 60])
+    let lateTail = metered(20, "a", 160, 10, 6)
+    old3.events = [
+      Event(t: day + 4, kind: "task_started", turn: "a", ordinal: 4),
+      metered(5, "a", 150, 50, 5), lateTail,
+    ]
+    var nextPage = Log(id: P3, origin: true)
+    nextPage.rollout = "rolloutF"
+    nextPage.offset = 52
+    nextPage.page = Page(first: 6, fork: "", cutoff: nil, source: "rolloutE", end: 6, bytes: 36,
+      ends: [16, 28, 40, 52])
+    nextPage.events = [
+      Event(t: day + 8, kind: "task_started", turn: "b", ordinal: 7),
+      metered(10, "b", 170, 20, 8),
+    ]
+    let outOfOrder = compute([proof3, old3, nextPage], now)
+    try check(
+      outOfOrder.all.tokens == 80 && outOfOrder.groups[P3]?.tokens == 80
+        && outOfOrder.groups[P3]?.latest == day + 20
+        && outOfOrder.confirmed == 2 && outOfOrder.confirmedTokensToday == 70
+        && outOfOrder.gaps == 0 && outOfOrder.retained == 0 && outOfOrder.skipped == 0
+        && outOfOrder.zero == 0,
+      "page chain order owns baselines even when tail timestamps are later")
   }
   print("PASS", count, "synthetic checks")
 }

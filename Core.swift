@@ -215,8 +215,8 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     }
     let chain = Array(rev.reversed())
     guard used.count == parts.count else { return nil }
-    var tagged = [(event: Event, part: Int)](), lastFirst = -1, start = 0, endExclusive = 0
-    var ends = [Int]()
+    var events = [Event](), lastFirst = -1, start = 0, endExclusive = 0
+    var ends = [Int](), breaks = [PageBreak]()
     var seenEvents = Set<Event>()
     for (i, part) in chain.enumerated() {
       guard let p = part.page, p.first > lastFirst, p.first >= 0, p.ends.count > 0 else {
@@ -229,12 +229,22 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       if offset < ends.count { ends.removeSubrange(offset...) }
       guard p.ends.count <= Int.max - ends.count else { return nil }
       ends.append(contentsOf: p.ends)
+      // Keep verified page chain order (file/ordinal order within each page),
+      // never a global timestamp splice: a later page restarts its baseline at
+      // history_base independently of the rewound tail's timestamps.
+      let pageStart = events.count
       // history_base rewinds visible context, not metered calls. Keep every
       // distinct page event; exact duplicates are dropped, numeric repeats are
       // handled as zero deltas rather than silently refunded here.
       for e in part.events {
         guard e.ordinal != nil else { return nil }
-        if seenEvents.insert(e).inserted { tagged.append((e, i)) }
+        if seenEvents.insert(e).inserted { events.append(e) }
+      }
+      if i > 0, events.count > pageStart, let pg = part.page {
+        let rollout = chain[i].rollout ?? ""
+        if !rollout.isEmpty {
+          breaks.append(PageBreak(index: pageStart, page: pg, rollout: rollout))
+        }
       }
       lastFirst = p.first
       let (nextEnd, endOverflow) = p.first.addingReportingOverflow(p.ends.count)
@@ -245,27 +255,11 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       endExclusive >= start, ends.count == endExclusive - start,
       let lastEnd = ends.last, lastEnd == new.offset
     else { return nil }
-    tagged.sort {
-      if $0.event.t != $1.event.t { return $0.event.t < $1.event.t }
-      let a = $0.event.ordinal ?? Int.max, b = $1.event.ordinal ?? Int.max
-      if a != b { return a < b }
-      return $0.part < $1.part
-    }
-    var firstIndex = [Int: Int]()
-    for (i, item) in tagged.enumerated() where firstIndex[item.part] == nil {
-      firstIndex[item.part] = i
-    }
-    var breaks = [PageBreak]()
-    for partIndex in 1..<chain.count {
-      if let at = firstIndex[partIndex], let pg = chain[partIndex].page {
-        breaks.append(PageBreak(index: at, page: pg))
-      }
-    }
-    breaks.sort { $0.index < $1.index }
     var merged = old
     merged.id = id
-    merged.events = tagged.map(\.event)
+    merged.events = events
     merged.pageBreaks = breaks.isEmpty ? nil : breaks
+    merged.pageRollouts = chain.map { $0.rollout ?? "" }
     merged.rollout = new.rollout
     merged.archive = parts.allSatisfy { $0.archive }
     merged.proofStamp = nil
@@ -324,6 +318,62 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     if let owner = rolloutOwner[source] { return logs[owner] ?? proofs[owner] }
     return nil
   }
+  // Verified page breaks: rebuild a later page's baseline from the last metered
+  // snapshot in the visible prefix at its history_base cut (page order, not time).
+  func pageSegments(_ x: Log) -> [(rollout: String, source: String, end: Int, events: ArraySlice<Event>)] {
+    let breaks = x.pageBreaks ?? []
+    let rolls = x.pageRollouts ?? []
+    var result = [(rollout: String, source: String, end: Int, events: ArraySlice<Event>)]()
+    var start = 0
+    for i in 0...breaks.count {
+      let stop = i < breaks.count ? breaks[i].index : x.events.count
+      guard stop >= start, stop <= x.events.count else { return [] }
+      let rollout: String
+      let source: String
+      let end: Int
+      if i == 0 {
+        rollout = rolls.indices.contains(0) ? rolls[0] : (x.rollout ?? "")
+        source = x.page?.source ?? ""
+        end = x.page?.end ?? 0
+      } else {
+        let b = breaks[i - 1]
+        rollout = rolls.indices.contains(i) ? rolls[i] : b.rollout
+        source = b.source
+        end = b.end ?? 0
+      }
+      result.append((rollout, source, end, x.events[start..<stop]))
+      start = stop
+    }
+    return result
+  }
+  func meterTotal(_ events: ArraySlice<Event>, _ end: Int) -> Usage? {
+    var best: (ordinal: Int, usage: Usage)?
+    for e in events {
+      guard let ordinal = e.ordinal, ordinal >= 0, ordinal < end, let u = e.total else { continue }
+      if best == nil || ordinal >= best!.ordinal { best = (ordinal, u) }
+    }
+    return best?.usage
+  }
+  func visibleBaseline(_ x: Log, _ source: String, _ end: Int, _ depth: Int = 0) -> Usage? {
+    guard !source.isEmpty, end > 0, depth < 8 else { return nil }
+    if let seg = pageSegments(x).first(where: { $0.rollout == source }) {
+      if let u = meterTotal(seg.events, end) { return u }
+      return visibleBaseline(x, seg.source, seg.end, depth + 1)
+    }
+    if source == x.id {
+      guard let p = proofs[source] else { return nil }
+      if let u = meterTotal(p.events[...], end) { return u }
+      if let pg = p.page, !pg.source.isEmpty, pg.source != source {
+        return visibleBaseline(x, pg.source, min(end, pg.end ?? end), depth + 1)
+      }
+      return nil
+    }
+    guard let evidence = evidenceLog(source, x.id) else { return nil }
+    if evidence.id == x.id && evidence.pageBreaks == nil && evidence.rollout == x.rollout {
+      return nil
+    }
+    return visibleBaseline(evidence, source, end, depth + 1)
+  }
   // Physical rollout IDs and logical thread IDs diverge after a revert.
   func prefix(_ child: Log, _ start: Double, _ base: Usage) -> Bool {
     var node = child, seen = Set<String>(), latest: Event?
@@ -366,28 +416,6 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     }
     guard node.origin, node.page?.first == 0, let x = latest else { return false }
     return x.t < start && x.total == base && base.valid
-  }
-  // A later page's first request may restart from a verified history_base
-  // baseline instead of inheriting the previous page's rewound tail total.
-  func boundaryVerified(_ l: Log, _ b: PageBreak, _ start: Double, _ baseline: Usage) -> Bool {
-    guard baseline.valid, let m = l.page, let end = b.end, let bytes = b.bytes,
-      b.first >= 0, end == b.first, bytes > 0, end >= m.first
-    else { return false }
-    let rel = end - m.first
-    guard rel >= 1, rel <= m.ends.count, m.ends[rel - 1] == bytes else { return false }
-    if prefix(l, start, baseline) { return true }
-    let srcID = canonical(b.source)
-    guard !b.source.isEmpty, srcID != l.id, let src = evidenceLog(b.source, l.id), src.origin,
-      src.foreignMeta == 0, !src.pageInvalid, src.bad == 0, let hp = src.page,
-      end >= hp.first, end - hp.first <= hp.ends.count,
-      hp.ends[end - hp.first - 1] == bytes
-    else { return false }
-    var latest: (Int, Usage)?
-    for x in src.events where x.t < start {
-      guard let total = x.total, let ordinal = x.ordinal, ordinal < end else { continue }
-      if latest == nil || ordinal >= latest!.0 { latest = (ordinal, total) }
-    }
-    return latest?.1 == baseline
   }
   func proven(_ l: Log, _ e: Event, _ u: Usage, _ v: Usage, _ task: [Event]) -> Bool {
     guard !l.origin, l.foreignMeta == 1, let rawSource = l.foreignID, rawSource != l.id,
@@ -490,9 +518,14 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     local.reserveCapacity(l.events.count)
     var row = r.groups[root] ?? Stats()
     let breakAt = Dictionary(uniqueKeysWithValues: (l.pageBreaks ?? []).map { ($0.index, $0) })
+    let breakBaselines = Dictionary(uniqueKeysWithValues: (l.pageBreaks ?? []).compactMap { b -> (Int, Usage)? in
+      guard let cut = visibleBaseline(l, b.source, b.end ?? 0), cut.valid else { return nil }
+      return (b.index, cut)
+    })
     var pendingBreak: PageBreak?
-    for (index, e) in l.events.enumerated() where e.t <= now {
+    for (index, e) in l.events.enumerated() {
       if let b = breakAt[index] { pendingBreak = b }
+      guard e.t <= now else { continue }
       let fp = e.total.map { Finger(t: e.t, turn: e.turn, u: $0) }
       let history =
         (!e.turn.isEmpty && inherited.contains(e.turn) && !l.fork.isEmpty)
@@ -519,20 +552,33 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         var old = prior
         var d = u
         var recovered = false, retainedReason: String?
-        var boundaryConfirmed = false
+        var boundaryConfirmed = false, boundaryUnverified = false
         if let boundary = pendingBreak {
           pendingBreak = nil
-          if let b = old, let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n {
-            let start = u.diff(v)
-            if start != b {
-              if boundaryVerified(l, boundary, e.t, start) {
-                d = v
-                boundaryConfirmed = true
-              } else {
-                // Never subtract a previous page's rewound tail from a new baseline.
-                old = nil
-              }
+          if let cut = breakBaselines[boundary.index], cut.valid, u.valid {
+            // Rebuild from the verified cutpoint baseline, covering positive,
+            // zero and negative cumulative differences without borrowing the
+            // rewound tail's baseline.
+            let delta = u.diff(cut)
+            if delta.n == 0 {
+              base = cut
+              r.zero += 1
+              continue
+            } else if delta.n > 0 {
+              d = delta
+              boundaryConfirmed = true
+            } else {
+              base = cut
+              r.skipped += 1
+              r.gap(e.t, "rollback")
+              auditGap?("rollback", l, e)
+              continue
             }
+          } else {
+            // Missing or invalid cutpoint proof: never inherit the previous
+            // page's cumulative total and never confirm a guessed baseline.
+            old = nil
+            boundaryUnverified = true
           }
         }
         if !boundaryConfirmed, let b = old {
@@ -557,12 +603,12 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
             r.zero += 1
             continue
           }
-          if old == nil && l.origin && e.last?.n == u.n
+          if old == nil && l.origin && !boundaryUnverified && e.last?.n == u.n
             && (l.fork.isEmpty
               || (!e.turn.isEmpty && logs[l.fork] != nil && !inherited.contains(e.turn)))
           {
             d = u
-          } else if l.origin, l.foreignMeta == 0, let pg = l.page, !pg.source.isEmpty,
+          } else if l.origin, l.foreignMeta == 0, !boundaryUnverified, let pg = l.page, !pg.source.isEmpty,
             pg.end == pg.first, let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n,
             prefix(l, e.t, u.diff(v))
           {
@@ -572,7 +618,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
               r.confirmedToday += 1
               r.confirmedTokensToday += v.n
             }
-          } else if old == nil, l.origin, !l.fork.isEmpty, l.parent.isEmpty, !e.turn.isEmpty,
+          } else if old == nil, l.origin, !boundaryUnverified, !l.fork.isEmpty, l.parent.isEmpty, !e.turn.isEmpty,
             !inherited.contains(e.turn), let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n,
             let ancestor = logs[l.fork], ancestor.origin,
             (l.page == nil ? ancestor.events.contains(where: { event in
