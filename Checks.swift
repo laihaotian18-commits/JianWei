@@ -1120,6 +1120,37 @@ func tests() throws {
         && report.confirmedTokensToday == 105 && report.gaps == 0
         && report.retained == 0 && report.skipped == 0 && report.duplicate == 0,
       "rewound tail and restarted attempt remain independently billed")
+    let P2 = UUID().uuidString.lowercased()
+    var proof2 = Log(id: P2, origin: true)
+    proof2.proofStamp = "rootProof2"
+    proof2.page = Page(first: 0, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [10, 20, 36])
+    proof2.events = [metered(2, "root", 1000, 1000, 2)]
+    var tail = Log(id: P2, origin: true)
+    tail.rollout = "rolloutC"
+    tail.offset = 60
+    tail.page = Page(first: 3, fork: "", cutoff: nil, source: P2, end: 3, bytes: 36,
+      ends: [12, 24, 36, 48, 60])
+    tail.events = [
+      Event(t: day + 4, kind: "task_started", turn: "a2", ordinal: 4),
+      metered(5, "a2", 1200, 200, 5), metered(6, "a2", 1450, 250, 6),
+      Event(t: day + 7, kind: "turn_aborted", turn: "a2", ordinal: 7),
+    ]
+    var restart = Log(id: P2, origin: true)
+    restart.rollout = "rolloutD"
+    restart.offset = 52
+    restart.page = Page(first: 4, fork: "", cutoff: nil, source: "rolloutC", end: 4,
+      bytes: 12, ends: [16, 28, 40, 52])
+    restart.events = [
+      Event(t: day + 8, kind: "task_started", turn: "b2", ordinal: 5),
+      metered(9, "b2", 1500, 500, 6), metered(10, "b2", 1600, 100, 7),
+    ]
+    let reset = compute([proof2, tail, restart], now)
+    try check(
+      reset.all.tokens == 1050 && reset.groups[P2]?.tokens == 1050
+        && reset.confirmed == 2 && reset.confirmedTokensToday == 700
+        && reset.gaps == 0 && reset.retained == 0 && reset.skipped == 0 && reset.duplicate == 0,
+      "new page baseline resets above rewound tail total without dropping tail calls")
   }
   print("PASS", count, "synthetic checks")
 }
