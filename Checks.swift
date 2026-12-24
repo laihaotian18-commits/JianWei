@@ -631,6 +631,51 @@ func tests() throws {
       && compute([forecastLog()], forecastBase + 26 * 3600, sleep: lateSleep).forecasts[0]
         == compute([forecastLog()], forecastBase + 26 * 3600, sleep: forecastSleep).forecasts[0],
     "sleep ledger retains sample-window history for stale forecasts")
+  // Exact compute-level repro: at ages 85500 (display lower is t-900) and 91000
+  // (display lower is t+4600), both inside and outside the sliding 24h window,
+  // the 3600s task and the 1800s remaining estimate must survive.
+  let longBase = 1_800_000_000.0
+  let longSamples = [0, 1800, 3600].map { offset -> Sample in
+    Sample(
+      t: longBase - 3600 + Double(offset), pool: "p", slot: "primary",
+      minutes: 10080, reset: longBase + 200000, used: 97 + Double(offset) / 1800)
+  }
+  let longLog = Log(
+    id: "long",
+    events: [
+      Event(t: longBase - 3600, kind: "task_started", turn: "a"),
+      Event(t: longBase, kind: "token_count", turn: "a", samples: longSamples),
+      Event(t: longBase, kind: "task_complete", turn: "a"),
+    ], origin: true)
+  for age in [0.0, 1464.0, 85500.0, 91000.0] {
+    let f = compute([longLog], longBase + age).forecasts[0]
+    try check(
+      f.seconds == 1800 && f.active == 3600 && f.rate == 2 && f.count == 3
+        && (age <= 900 ? !f.stale : f.stale && f.historical),
+      "Long compute keeps 1800 seconds at age \(Int(age))")
+  }
+  let longEnded = compute([longLog], longBase + 200001).forecasts[0]
+  try check(
+    longEnded.expired && longEnded.seconds == nil && longEnded.rate == nil,
+    "Long compute expires at reset")
+  // Sleep clipping must use the same forecast floor as active time. The 1200s
+  // sleep overlap is inside the task and must still be subtracted at both ages.
+  let longSleepSpans = [Span(longBase - 1800, longBase - 600)]
+  let longSleep = SleepWindow(spans: longSleepSpans)
+  var longLedger = SleepLedger(), longHistory = SleepReader()
+  longHistory.earliest = longBase - 30 * 86400
+  longHistory.spans = longSleepSpans
+  _ = longLedger.snapshot(longBase) { longHistory }
+  for age in [0.0, 1464.0, 85500.0, 91000.0] {
+    let now = longBase + age
+    let viaLedger = longLedger.snapshot(now) { longHistory }
+    let direct = compute([longLog], now, sleep: longSleep).forecasts[0]
+    let ledger = compute([longLog], now, sleep: viaLedger).forecasts[0]
+    try check(
+      direct == ledger && direct.seconds == 1200 && direct.active == 2400 && direct.rate == 3
+        && viaLedger.spans == longSleepSpans && !viaLedger.estimated,
+      "Long compute clips active and sleep spans consistently at age \(Int(age))")
+  }
   // Stale without enough samples stays without a forecast (no invented value).
   let thin = predict(Array(qs.dropFirst()), sp, now + 901)[0]
   try check(

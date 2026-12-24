@@ -22,6 +22,12 @@ func union(_ spans: [Span], _ start: Double, _ end: Double) -> [Span] {
   return result
 }
 func duration(_ spans: [Span]) -> Double { spans.reduce(0) { $0 + $1.b - $1.a } }
+// A weekly cycle plus its 24-hour sample window fits in eight days. Forecast
+// active spans and sleep spans must be clipped at this same floor instead of
+// the sliding display window (`lower`), or a stale same-cycle estimate loses
+// the activity that happened before the current day/24h boundary.
+let forecastLookback = 8 * 86400.0
+func forecastFloor(_ now: Double) -> Double { now - forecastLookback }
 // Exact units of 10^-7 USD per token; parsed counts are below 10^12.
 struct Rate { let input, cache, output: Int }
 let shortRate = Rate(input: 80, cache: 4, output: 400)
@@ -212,11 +218,10 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   r.day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
   let day = r.day
   let lower = min(detail?.start ?? day, now - 86400)
-  // A quota cycle is at most seven days, so any non-expired latest sample and
-  // its 24-hour window sit within eight days. Forecast activity is collected
-  // over this fixed reach instead of the display window, which slides with
-  // `now`; otherwise a stale estimate would lose early sample intervals.
-  let forecastReach = now - 8 * 86400
+  // Display stats keep `lower` (today/local 24h), but forecast activity and
+  // sleep are clipped at the shared forecast floor so the sliding display
+  // window cannot trim a same-cycle sample-time estimate.
+  let forecastReach = forecastFloor(now)
   let grouped = Dictionary(grouping: files, by: { $0.id })
   var logs = [String: Log]()
   var archived = Set<String>()
