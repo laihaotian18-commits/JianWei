@@ -169,47 +169,154 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   var logs = [String: Log]()
   var archived = Set<String>()
   var proofs = [String: Log]()
+  var plainCount = [String: Int]()
+  var verifiedChain = Set<String>()
+  var rolloutOwner = [String: String]()
+  for id in grouped.keys.sorted() {
+    let evidence = grouped[id]!.filter { $0.proofStamp != nil }
+    if evidence.count == 1 { proofs[id] = evidence[0] }
+  }
+  // Revert/continuation pages supersede an earlier page's tail at history_base.
+  // Only a linear chain whose physical source, ordinal and byte edges all verify
+  // is merged. Anything ambiguous keeps the previous per-file ambiguity barriers.
+  func mergePages(_ parts: [Log], _ id: String) -> Log? {
+    guard parts.count > 1, parts.allSatisfy({ $0.origin && $0.foreignMeta == 0 && $0.bad == 0
+      && !$0.pageInvalid && $0.page != nil && $0.rollout != nil && $0.rollout!.isEmpty == false })
+    else { return nil }
+    let referenced = Set(parts.compactMap { $0.page?.source }.filter { !$0.isEmpty })
+    guard parts.filter({ !referenced.contains($0.rollout!) }).count == 1,
+      let head = parts.first(where: { !referenced.contains($0.rollout!) })
+    else { return nil }
+    var rev = [head], used = Set([head.rollout!])
+    var cur = head
+    while true {
+      guard let cp = cur.page else { return nil }
+      if cp.source.isEmpty { break }
+      if let pred = parts.first(where: { $0.rollout == cp.source }) {
+        guard !used.contains(cp.source), let pp = pred.page, !pp.ends.isEmpty,
+          cp.first >= pp.first, cp.first <= pp.first + pp.ends.count,
+          cp.end == cp.first, let bytes = cp.bytes, bytes > 0,
+          pp.ends[cp.first - pp.first - 1] == bytes
+        else { return nil }
+        rev.append(pred); used.insert(pred.rollout!); cur = pred
+        continue
+      }
+      let source = cp.source == id ? proofs[id]
+        : (logs[cp.source] ?? proofs[cp.source] ?? rolloutOwner[cp.source].flatMap { logs[$0] ?? proofs[$0] })
+      guard let evidence = source, evidence.origin, evidence.foreignMeta == 0,
+        evidence.bad == 0, !evidence.pageInvalid, let ep = evidence.page, ep.first == 0,
+        cp.first > 0, cp.end == cp.first, let bytes = cp.bytes, bytes > 0,
+        cp.first <= ep.ends.count, ep.ends[cp.first - 1] == bytes
+      else { return nil }
+      break
+    }
+    let chain = rev.reversed()
+    guard used.count == parts.count else { return nil }
+    var events = [Event](), lastFirst = -1, start = 0, endExclusive = 0, ends = [Int]()
+    for (i, part) in chain.enumerated() {
+      guard let p = part.page, p.first > lastFirst, p.ends.count > 0 else { return nil }
+      if i == 0 { start = p.first }
+      let offset = p.first - start
+      guard offset <= ends.count else { return nil }
+      if offset < ends.count { ends.removeSubrange(offset...) }
+      ends.append(contentsOf: p.ends)
+      let nextFirst = i + 1 < rev.count ? rev[rev.count - 2 - i].page!.first : Int.max
+      for e in part.events {
+        guard let o = e.ordinal else { return nil }
+        if o >= p.first && o < nextFirst { events.append(e) }
+      }
+      lastFirst = p.first
+      endExclusive = p.first + p.ends.count
+    }
+    guard let old = chain.first, let new = rev.first, let op = old.page,
+      ends.count == endExclusive - start, let lastEnd = ends.last, lastEnd == new.offset
+    else { return nil }
+    events.sort { ($0.ordinal ?? 0) < ($1.ordinal ?? 0) }
+    var merged = old
+    merged.id = id
+    merged.events = events
+    merged.rollout = new.rollout
+    merged.archive = parts.allSatisfy { $0.archive }
+    merged.proofStamp = nil
+    merged.page = Page(first: start, fork: op.fork, cutoff: op.cutoff, source: op.source,
+      end: op.end, bytes: op.bytes, ends: ends)
+    return merged
+  }
+  // Index every plain part first so chains verify chain links and single-page
+  // ancestors regardless of id sort order.
+  var pending = [String: [Log]]()
   for id in grouped.keys.sorted() {
     let parts = grouped[id]!.filter { $0.proofStamp == nil }
-    if parts.isEmpty {
-      if grouped[id]?.count == 1 { proofs[id] = grouped[id]?.first }
+    if parts.isEmpty { continue }
+    plainCount[id] = parts.count
+    for part in parts { if let r = part.rollout, !r.isEmpty { rolloutOwner[r] = id } }
+    if parts.allSatisfy({ $0.archive }) { archived.insert(id) }
+    if parts.count == 1 {
+      logs[id] = parts[0]
+    } else {
+      pending[id] = parts
+    }
+  }
+  for id in grouped.keys.sorted() {
+    var l: Log
+    if let single = logs[id] {
+      l = single
+    } else if let parts = pending[id] {
+      if let merged = mergePages(parts, id) {
+        l = merged
+        verifiedChain.insert(id)
+      } else {
+        let ordered = parts.sorted { $0.events.count > $1.events.count }
+        l = ordered[0]
+        var seen = Set(l.events)
+        for p in ordered.dropFirst() {
+          for e in p.events where seen.insert(e).inserted { l.events.append(e) }
+        }
+        l.events.sort { $0.t < $1.t }
+      }
+      logs[id] = l
+    } else {
       continue
     }
-    if parts.allSatisfy({ $0.archive }) { archived.insert(id) }
-    let ordered = parts.sorted { $0.events.count > $1.events.count }
-    var l = ordered[0]
-    if ordered.count > 1 {
-      var seen = Set(l.events)
-      for p in ordered.dropFirst() {
-        for e in p.events where seen.insert(e).inserted { l.events.append(e) }
-      }
-      l.events.sort { $0.t < $1.t }
-    }
-    logs[id] = l
     r.bad += l.bad
     r.issues += l.issues.filter { ($0.time ?? 0) <= now }
+  }
+  func unambiguous(_ id: String) -> Bool {
+    plainCount[id] == 1 || verifiedChain.contains(id)
+      || (plainCount[id] == nil && grouped[id]?.count == 1)
+  }
+  func canonical(_ source: String) -> String { rolloutOwner[source] ?? source }
+  func evidenceLog(_ source: String, _ selfID: String) -> Log? {
+    if source == selfID { return proofs[source] }
+    if let l = logs[source] { return l }
+    if let l = proofs[source] { return l }
+    if let owner = rolloutOwner[source] { return logs[owner] ?? proofs[owner] }
+    return nil
   }
   // Physical rollout IDs and logical thread IDs diverge after a revert.
   func prefix(_ child: Log, _ start: Double, _ base: Usage) -> Bool {
     var node = child, seen = Set<String>(), latest: Event?
     while let p = node.page, !p.source.isEmpty {
+      let source = canonical(p.source)
       guard seen.insert(node.id).inserted, !node.pageInvalid, node.bad == 0,
-        grouped[node.id]?.count == 1, grouped[p.source]?.count == 1,
-        let src = logs[p.source] ?? proofs[p.source], let head = src.page, !src.pageInvalid, src.bad == 0,
+        unambiguous(node.id), unambiguous(source),
+        let src = evidenceLog(p.source, node.id),
+        let head = src.page, !src.pageInvalid, src.bad == 0,
         let end = p.end, end == p.first, end > head.first,
         end - head.first <= head.ends.count, head.ends[end - head.first - 1] == p.bytes,
         src.origin ? src.foreignMeta == 0 : src.foreignMeta == 1 else { return false }
       let owner = src.origin ? src.id : src.foreignID
       if node.origin {
-        guard !p.fork.isEmpty, p.cutoff == end else { return false }
+        guard p.fork.isEmpty ? (source == node.id && (p.cutoff == nil || p.cutoff == end))
+          : p.cutoff == end else { return false }
         // A logical parent may itself inherit the requested prefix through multiple forks.
         var logical = p.fork
-        while logical != owner {
-          guard seen.insert(logical).inserted, grouped[logical]?.count == 1,
+        while !logical.isEmpty && logical != owner {
+          guard seen.insert(logical).inserted, unambiguous(logical),
             let parent = logs[logical], parent.origin, parent.foreignMeta == 0,
             !parent.pageInvalid, parent.bad == 0, let link = parent.page,
             let stop = link.end, stop == link.first, stop == link.cutoff, stop >= end,
-            grouped[link.source]?.count == 1, let next = logs[link.source],
+            unambiguous(link.source), let next = logs[link.source],
             next.origin, next.foreignMeta == 0, next.id == link.fork,
             !next.pageInvalid, next.bad == 0, let segment = next.page,
             stop > segment.first, stop - segment.first <= segment.ends.count,
@@ -230,9 +337,9 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     return x.t < start && x.total == base && base.valid
   }
   func proven(_ l: Log, _ e: Event, _ u: Usage, _ v: Usage, _ task: [Event]) -> Bool {
-    guard !l.origin, l.foreignMeta == 1, let source = l.foreignID, source != l.id,
-      grouped[l.id]?.count == 1, grouped[source]?.count == 1,
-      let prior = logs[source] ?? proofs[source], prior.origin, !e.turn.isEmpty,
+    guard !l.origin, l.foreignMeta == 1, let rawSource = l.foreignID, rawSource != l.id,
+      let prior = evidenceLog(rawSource, l.id), prior.origin, !e.turn.isEmpty,
+      unambiguous(l.id), unambiguous(canonical(rawSource)), rawSource != "",
       prior.proofStamp == nil || l.page?.source.isEmpty == false,
       u.valid, v.valid, v.n > 0, u.n > v.n,
       let start = task.first, start.kind == "task_started", start.t < e.t,
@@ -376,6 +483,16 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
               || (!e.turn.isEmpty && logs[l.fork] != nil && !inherited.contains(e.turn)))
           {
             d = u
+          } else if old == nil, l.origin, l.foreignMeta == 0, let pg = l.page, !pg.source.isEmpty,
+            pg.end == pg.first, let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n,
+            prefix(l, e.t, u.diff(v))
+          {
+            d = v
+            r.confirmed += 1
+            if e.t >= day {
+              r.confirmedToday += 1
+              r.confirmedTokensToday += v.n
+            }
           } else if old == nil, l.origin, !l.fork.isEmpty, l.parent.isEmpty, !e.turn.isEmpty,
             !inherited.contains(e.turn), let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n,
             let ancestor = logs[l.fork], ancestor.origin,

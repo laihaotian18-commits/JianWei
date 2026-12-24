@@ -901,6 +901,115 @@ func tests() throws {
   try check(
     found?.events.map(\.kind) == ["token_count", "task_started"]
       && found?.events.first?.total?.n == 100, "real oversized metadata")
+  do {
+    let P = UUID().uuidString.lowercased(), R1 = UUID().uuidString.lowercased(),
+      R2 = UUID().uuidString.lowercased(), C = UUID().uuidString.lowercased()
+    func record(_ i: Int, _ sec: Int, _ type: String, _ payload: J) throws -> Data {
+      let obj: J = ["ordinal": i, "timestamp": simple.string(from: Date(timeIntervalSince1970: day + Double(sec))),
+        "type": type, "payload": payload]
+      return try JSONSerialization.data(withJSONObject: obj) + Data([10])
+    }
+    func meter(_ i: Int, _ sec: Int, _ turn: String, _ total: Int, _ delta: Int) throws -> Data {
+      func usage(_ n: Int) -> J { ["total_tokens": n, "input_tokens": n, "cached_input_tokens": 0, "output_tokens": 0] }
+      return try record(i, sec, "event_msg", ["type":"token_count", "turn_id":turn,
+        "info":["total_token_usage":usage(total), "last_token_usage":usage(delta)]])
+    }
+    func packed(_ data: Data, _ zstd: String) throws -> Data {
+      let proc = Process(), input = Pipe(), output = Pipe()
+      proc.executableURL = URL(fileURLWithPath:zstd); proc.arguments = ["-qc"]
+      proc.standardInput = input; proc.standardOutput = output
+      try proc.run(); try input.fileHandleForWriting.write(contentsOf:data); try input.fileHandleForWriting.close()
+      let bytes = output.fileHandleForReading.readDataToEndOfFile(); proc.waitUntilExit()
+      guard proc.terminationStatus == 0 else { throw Failure.check }; return bytes
+    }
+    // Revert pages are named <thread>_<rollout>. A compressed root proves the first
+    // history_base; later pages chain by physical rollout id and supersede the tail.
+    func populate(_ dir: URL, boundary: Bool = true, proof: Bool = true, zstd: String) throws {
+      let arch = dir.appendingPathComponent("archived_sessions")
+      try fm.createDirectory(at: arch, withIntermediateDirectories: true)
+      try fm.createDirectory(at: dir.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+      let base = try record(0, 0, "session_meta", ["id": P])
+        + record(1, 1, "event_msg", ["type": "task_started", "turn_id": "old"])
+        + meter(2, 2, "old", 100, 100)
+      if proof {
+        try packed(base, zstd).write(to: arch.appendingPathComponent("rollout-2026-12-15T00-00-00-\(P).jsonl.zst"))
+      }
+      let head = try record(3, 3, "session_meta", ["id": P, "history_base": ["thread_id": P,
+          "end_ordinal_exclusive": 3, "end_byte_offset": boundary ? base.count : base.count - 1]])
+        + record(4, 4, "event_msg", ["type": "task_started", "turn_id": "a"])
+        + meter(5, 5, "a", 150, 50)
+      let cut = head.count
+      try (head + meter(6, 6, "a", 260, 10)).write(
+        to: arch.appendingPathComponent("rollout-2026-12-16T17-23-43-\(P)_\(R1).jsonl"))
+      try (try record(6, 7, "session_meta", ["id": P, "history_base": ["thread_id": R1,
+          "end_ordinal_exclusive": 6, "end_byte_offset": cut]])
+        + meter(7, 8, "a", 170, 20)
+        + record(8, 9, "event_msg", ["type": "task_complete", "turn_id": "a"])).write(
+        to: arch.appendingPathComponent("rollout-2026-12-17T01-00-00-\(P)_\(R2).jsonl"))
+      try (try record(6, 10, "session_meta", ["id": C, "forked_from_id": P,
+          "forked_from_ordinal_exclusive": 6, "history_base": ["thread_id": R2,
+          "end_ordinal_exclusive": 6, "end_byte_offset": cut]])
+        + record(7, 11, "event_msg", ["type": "task_started", "turn_id": "c"])
+        + meter(8, 12, "c", 180, 30)
+        + record(9, 13, "event_msg", ["type": "task_complete", "turn_id": "c"])).write(
+        to: arch.appendingPathComponent("rollout-2026-12-17T02-00-00-\(C).jsonl"))
+    }
+    if let zstd = try Index().decoder {
+      let root = try scratch()
+      defer { try? fm.removeItem(at: root) }
+      try populate(root, zstd: zstd)
+      let cache = root.appendingPathComponent("revert.sqlite").path
+      let cold = try Index(cache)
+      let logs = try cold.scan(root)
+      let pages = logs.filter { $0.proofStamp == nil && $0.id == P }
+      try check(
+        pages.count == 2 && pages.allSatisfy { $0.origin && $0.foreignMeta == 0 && $0.archive }
+          && Set(pages.compactMap(\.rollout)) == Set([R1, R2])
+          && logs.first { $0.id == C }?.origin == true && logs.allSatisfy { $0.foreignMeta == 0 },
+        "revert page identity uses leading thread UUID")
+      let report = compute(logs, now)
+      try check(
+        report.gaps == 0 && report.skipped == 0 && report.retained == 0 && report.confirmed == 2
+          && report.confirmedToday == 2 && report.confirmedTokensToday == 80
+          && report.all.tokens == 100 && report.groups[P]?.tokens == 70
+          && report.groups[C]?.tokens == 30 && report.foreignTokens == 0,
+        "revert chain supersedes discarded tail and confirms prefix once")
+      let warm = try Index(cache)
+      try check(
+        try compute(warm.scan(root), now) == report && warm.bytes == 0 && warm.decodes == 0,
+        "revert chain cache restart equals rebuild")
+      if let (key, entry) = warm.files.first(where: { $0.value.proofStamp == nil && $0.value.rollout == R2 }) {
+        var legacy = entry
+        legacy.identitySchema = nil
+        legacy.id = R2; legacy.rollout = nil; legacy.origin = false
+        legacy.foreignMeta = 1; legacy.foreignID = P
+        try warm.save(key, legacy)
+      } else { try check(false, "revert page cache entry present") }
+      let migrated = try Index(cache)
+      try check(
+        try compute(migrated.scan(root), now) == report && migrated.bytes > 0,
+        "legacy identity cache rebuilt from revert filename")
+      let broken = try scratch()
+      defer { try? fm.removeItem(at: broken) }
+      try populate(broken, boundary: false, zstd: zstd)
+      let unproven = compute(try Index().scan(broken), now)
+      try check(
+        unproven.confirmed == 0 && unproven.retained == 3 && unproven.skipped == 0
+          && unproven.gaps == 3 && unproven.all.tokens == 210
+          && unproven.issues.map(\.reason) == ["firstRetainLast", "rollbackRetainLast", "firstRetainLast"]
+          && !unproven.issues.contains { $0.reason == "pendingForkParent" },
+        "wrong history boundary is not merged or confirmed")
+      let orphan = try scratch()
+      defer { try? fm.removeItem(at: orphan) }
+      try populate(orphan, proof: false, zstd: zstd)
+      let missing = compute(try Index().scan(orphan), now)
+      try check(
+        missing.confirmed == 0 && missing.retained == 3 && missing.skipped == 0
+          && missing.gaps == 3 && missing.all.tokens == 210
+          && !missing.issues.contains { $0.reason == "pendingForkParent" },
+        "missing compressed root keeps retained gaps and resolves parent")
+    } else { print("SKIP revert-page fixtures: zstd unavailable") }
+  }
   print("PASS", count, "synthetic checks")
 }
 func stress() throws {

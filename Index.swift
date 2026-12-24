@@ -141,6 +141,8 @@ struct Page: Codable, Equatable {
 struct Log: Codable, Equatable {
   var page: Page?, pageInvalid = false
   var rawPageOffsets: Bool? = true
+  var rollout: String? = nil
+  var identitySchema: Int? = 1
   var detailSchema: Int? = 1
   var contexts: [String: TurnInfo]? = [:]
   // A compressed prefix is evidence only, never a billable rollout.
@@ -469,7 +471,13 @@ final class Index {
     let deadline = ProcessInfo.processInfo.systemUptime + 6
     while let p = queue.popLast() {
       let id = p.source
-      guard !plain.contains(id), let candidates = catalog[id], candidates.count == 1,
+      // A logical session can have an uncompressed continuation page whose prefix
+      // lives at an earlier ordinal in a compressed page of the same session.
+      let continuesProof = next.values.contains { l in
+        l.proofStamp == nil && l.origin && l.foreignMeta == 0 && l.page?.source == id &&
+          (l.page?.first ?? 0) > 0 && l.page?.end == l.page?.first && (l.page?.bytes ?? 0) > 0
+      }
+      guard (!plain.contains(id) || continuesProof), let candidates = catalog[id], candidates.count == 1,
         let url = candidates.first, let n = p.bytes, n > 0, n <= 32 << 20, n <= budget,
         p.end == p.first, seen.count < 8, seen.insert(id).inserted else { continue }
       budget -= n
@@ -601,13 +609,23 @@ final class Index {
           var l = files[k] ?? Log()
           if l.foreignMeta > 0 && l.foreignID == nil { l = Log() }
           if l.page != nil && l.rawPageOffsets != true { l = Log() }
+          if l.identitySchema != 1 { l = Log() }
           if l.size == size && l.stamp == stamp && l.archive == arch {
             next[k] = l
             return
           }
-          let tail = String(url.deletingPathExtension().lastPathComponent.suffix(36))
-          let expected = UUID(uuidString: tail) != nil ? tail : ""
-          if size < l.size || (size == l.size && stamp != l.stamp) { l = Log() }
+          let stem = url.deletingPathExtension().lastPathComponent
+          let tail = String(stem.suffix(36))
+          // Revert pages use <thread>_<rollout>.jsonl; the trailing UUID is not the session identity.
+          var expected = UUID(uuidString: tail) != nil ? tail : ""
+          if expected != "", stem.count > 37,
+            stem[stem.index(stem.endIndex, offsetBy: -37)] == "_"
+          {
+            let thread = String(stem.dropLast(37).suffix(36))
+            if UUID(uuidString: thread) != nil { expected = thread }
+          }
+          if size < l.size || (size == l.size && stamp != l.stamp) || l.rollout == nil { l = Log() }
+          l.rollout = UUID(uuidString: tail) != nil ? tail : ""
           if l.offset > 0 {
             let hash = try digest(f, l.offset)
             if hash != l.edge { l = Log() }
