@@ -194,9 +194,12 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       if cp.source.isEmpty { break }
       if let pred = parts.first(where: { $0.rollout == cp.source }) {
         guard !used.contains(cp.source), let pp = pred.page, !pp.ends.isEmpty,
-          cp.first >= pp.first, cp.first <= pp.first + pp.ends.count,
+          pp.first >= 0, cp.first > pp.first
+        else { return nil }
+        let (rel, relOverflow) = cp.first.subtractingReportingOverflow(pp.first)
+        guard !relOverflow, rel >= 1, rel <= pp.ends.count,
           cp.end == cp.first, let bytes = cp.bytes, bytes > 0,
-          pp.ends[cp.first - pp.first - 1] == bytes
+          pp.ends[rel - 1] == bytes
         else { return nil }
         rev.append(pred); used.insert(pred.rollout!); cur = pred
         continue
@@ -214,11 +217,15 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     guard used.count == parts.count else { return nil }
     var events = [Event](), lastFirst = -1, start = 0, endExclusive = 0, ends = [Int]()
     for (i, part) in chain.enumerated() {
-      guard let p = part.page, p.first > lastFirst, p.ends.count > 0 else { return nil }
+      guard let p = part.page, p.first > lastFirst, p.first >= 0, p.ends.count > 0 else {
+        return nil
+      }
       if i == 0 { start = p.first }
+      guard p.first >= start else { return nil }
       let offset = p.first - start
       guard offset <= ends.count else { return nil }
       if offset < ends.count { ends.removeSubrange(offset...) }
+      guard p.ends.count <= Int.max - ends.count else { return nil }
       ends.append(contentsOf: p.ends)
       let nextFirst = i + 1 < rev.count ? rev[rev.count - 2 - i].page!.first : Int.max
       for e in part.events {
@@ -226,10 +233,13 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         if o >= p.first && o < nextFirst { events.append(e) }
       }
       lastFirst = p.first
-      endExclusive = p.first + p.ends.count
+      let (nextEnd, endOverflow) = p.first.addingReportingOverflow(p.ends.count)
+      guard !endOverflow else { return nil }
+      endExclusive = nextEnd
     }
     guard let old = chain.first, let new = rev.first, let op = old.page,
-      ends.count == endExclusive - start, let lastEnd = ends.last, lastEnd == new.offset
+      endExclusive >= start, ends.count == endExclusive - start,
+      let lastEnd = ends.last, lastEnd == new.offset
     else { return nil }
     events.sort { ($0.ordinal ?? 0) < ($1.ordinal ?? 0) }
     var merged = old

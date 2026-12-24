@@ -1010,6 +1010,74 @@ func tests() throws {
         "missing compressed root keeps retained gaps and resolves parent")
     } else { print("SKIP revert-page fixtures: zstd unavailable") }
   }
+  do {
+    // Revert links must have a strictly later start ordinal within the previous
+    // page's byte table. Equal starts used to index -1; extreme values must not trap.
+    func paged(_ id: String, _ rollout: String, _ first: Int, _ ends: [Int],
+               _ source: String = "", _ end: Int? = nil, _ bytes: Int? = nil,
+               _ events: [Event] = []) -> Log {
+      var l = Log(id: id, fork: "", parent: "", events: events, origin: true)
+      l.rollout = rollout
+      l.page = Page(first: first, fork: "", cutoff: nil, source: source, end: end, bytes: bytes, ends: ends)
+      return l
+    }
+    func step(_ t: Double, _ kind: String, _ total: Int? = nil, _ last: Int? = nil) -> Event {
+      var e = Event(
+        t: day + t, kind: kind, turn: "a", model: "gpt-6.3-astra",
+        total: total.map { u($0) }, last: last.map { u($0) })
+      e.ordinal = 6
+      return e
+    }
+    let probe = [
+      paged("probeSameStart", "r1", 5, [12], "", nil, nil,
+        [step(1, "task_started"), step(2, "token_count", 100, 50)]),
+      paged("probeSameStart", "r2", 5, [12], "r1", 5, 12,
+        [step(3, "task_started"), step(4, "token_count", 200, 100)]),
+    ]
+    let same = compute(probe, now)
+    try check(
+      same.all.tokens == 150 && same.retained == 1 && same.gaps == 1
+        && same.confirmed == 0 && same.skipped == 0
+        && same.issues.map(\.reason) == ["firstRetainLast"],
+      "same start page link is rejected without trapping")
+    let beyond = [
+      paged("probeBeyond", "r1", 5, [12], "", nil, nil,
+        [step(1, "task_started"), step(2, "token_count", 100, 50)]),
+      paged("probeBeyond", "r2", 7, [12], "r1", 7, 12,
+        [step(3, "task_started"), step(4, "token_count", 200, 100)]),
+    ]
+    let past = compute(beyond, now)
+    try check(
+      past.all.tokens == 150 && past.retained == 1 && past.gaps == 1
+        && past.confirmed == 0 && past.skipped == 0
+        && past.issues.map(\.reason) == ["firstRetainLast"],
+      "page link past byte table end is rejected")
+    let maxStart = [
+      paged("probeMaxStart", "r1", Int.max, [12], "", nil, nil,
+        [step(1, "task_started"), step(2, "token_count", 100, 50)]),
+      paged("probeMaxStart", "r2", Int.max, [12], "r1", Int.max, 12,
+        [step(3, "task_started"), step(4, "token_count", 200, 100)]),
+    ]
+    let top = compute(maxStart, now)
+    try check(
+      top.all.tokens == 150 && top.retained == 1 && top.gaps == 1
+        && top.confirmed == 0 && top.skipped == 0
+        && top.issues.map(\.reason) == ["firstRetainLast"],
+      "max ordinal equal start rejects before addition overflow")
+    let high = Int.max - 1
+    let highTail = [
+      paged("probeHighTail", "r1", high, [12, 13], "", nil, nil,
+        [step(1, "task_started"), step(2, "token_count", 100, 50)]),
+      paged("probeHighTail", "r2", Int.max, [13], "r1", Int.max, 12,
+        [step(3, "task_started"), step(4, "token_count", 200, 100)]),
+    ]
+    let tail = compute(highTail, now)
+    try check(
+      tail.all.tokens == 150 && tail.retained == 1 && tail.gaps == 1
+        && tail.confirmed == 0 && tail.skipped == 0
+        && tail.issues.map(\.reason) == ["firstRetainLast"],
+      "extreme ordinal range overflow rejects merge")
+  }
   print("PASS", count, "synthetic checks")
 }
 func stress() throws {
