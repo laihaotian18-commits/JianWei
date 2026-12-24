@@ -526,10 +526,88 @@ func tests() throws {
       reset: now + 90000, used: $0.element)
   }
   let sp = [Span(now - 5400, now)]
-  try check(predict(qs, sp, now).first?.seconds == 44640, "forecast")
+  let live = predict(qs, sp, now)[0]
+  try check(live.seconds == 44640 && live.rate == 5 && !live.stale && !live.expired && !live.historical,
+    "forecast")
+  // Exactly 15 minutes is still current; any later time is stale but keeps the
+  // last valid same-cycle estimate and its rate.
+  let atBoundary = predict(qs, sp, now + 900)[0]
   try check(
-    predict(qs, sp, now + 901)[0].seconds == nil && predict(qs, sp, now + 90000)[0].expired,
-    "stale reset")
+    !atBoundary.stale && atBoundary.seconds == 44640 && atBoundary.rate == 5
+      && !atBoundary.historical, "15 minute boundary stays live")
+  let stale = predict(qs, sp, now + 900.001)[0]
+  try check(
+    stale.stale && !stale.expired && stale.seconds == 44640 && stale.rate == 5
+      && stale.historical, "past 15 minutes keeps same-cycle historical estimate")
+  let justBeforeReset = predict(qs, sp, now + 89999)[0]
+  try check(
+    justBeforeReset.stale && !justBeforeReset.expired && justBeforeReset.seconds == 44640
+      && justBeforeReset.historical, "stale estimate remains before reset")
+  let ended = predict(qs, sp, now + 90000)[0]
+  try check(
+    ended.expired && ended.stale && ended.seconds == nil && ended.rate == nil && !ended.historical,
+    "reset drops stale estimate instead of carrying it")
+  let nearReset = Sample(
+    t: now + 89999, pool: "a", slot: "primary", minutes: 10080, reset: now + 90000, used: 38)
+  let expiredFresh = predict(qs + [nearReset], sp + [Span(now, now + 89999)], now + 90000)[0]
+  try check(
+    expiredFresh.expired && !expiredFresh.stale && expiredFresh.seconds == nil
+      && expiredFresh.rate == nil && !expiredFresh.historical,
+    "reset drops even a just-updated estimate")
+  // A new sample in the same cycle clears staleness and recalculates the rate.
+  let nextSample = Sample(
+    t: now + 1200, pool: "a", slot: "primary", minutes: 10080, reset: now + 90000, used: 40)
+  let recovered = predict(qs + [nextSample], sp + [Span(now, now + 1200)], now + 1200)[0]
+  try check(
+    !recovered.stale && !recovered.expired && !recovered.historical && recovered.rate != nil
+      && recovered.seconds != nil && recovered.seconds != stale.seconds
+      && abs((recovered.rate ?? 0) - 57.0 / 11.0) < 1e-9, "new sample auto-recovers forecast")
+  // A fresh sample from the next reset cycle starts from scratch; the previous
+  // cycle's estimate is never carried across the reset.
+  let nextReset = now + 90000 + 604800
+  let afterReset = Sample(
+    t: now + 90060, pool: "a", slot: "primary", minutes: 10080, reset: nextReset, used: 1)
+  let crossed = predict(qs + [afterReset], [Span(now + 90000, now + 90060)], now + 90060)[0]
+  try check(
+    !crossed.stale && !crossed.expired && crossed.rate == nil && crossed.seconds == nil
+      && !crossed.historical && crossed.left == 99, "new cycle does not carry old estimate")
+  // Stale without enough samples stays without a forecast (no invented value).
+  let thin = predict(Array(qs.dropFirst()), sp, now + 901)[0]
+  try check(
+    thin.stale && !thin.expired && thin.rate == nil && thin.seconds == nil && !thin.historical,
+    "stale insufficient samples keep no estimate")
+  try check(
+    quotaHeroMode(.ready, [stale], hasReport: true) == .historical
+      && quotaHeroMode(.ready, [ended], hasReport: true) == .expired
+      && quotaHeroMode(.ready, [live], hasReport: true) == .live
+      && quotaHeroMode(.ready, [thin], hasReport: true) == .staleInsufficient
+      && quotaHeroMode(.ready, [], hasReport: true) == .noSnapshot
+      && quotaHeroMode(.noRecords, [], hasReport: false) == .noSnapshot
+      && quotaHeroMode(.loading, [], hasReport: false) == .loading,
+    "quota hero modes for live stale reset thin and missing snapshots")
+  try check(
+    quotaHeroMode(.partial, [stale], hasReport: true) == .readError
+      && quotaHeroMode(.directoryUnreadable, [live], hasReport: false) == .readError
+      && quotaHeroMode(.indexUnavailable, [], hasReport: false) == .readError,
+    "read errors stay distinct from stale historical estimates")
+  try check(
+    ReadState.loading.text == "正在读取本地记录" && ReadState.ready.text == ""
+      && ReadState.noRecords.text == "还没有找到 Codex 记录"
+      && ReadState.partial.text == "部分记录无法读取"
+      && ReadState.directoryUnreadable.text == "无法读取记录目录"
+      && ReadState.indexUnavailable.text == "本地索引不可用"
+      && !ReadState.loading.isError && !ReadState.ready.isError && !ReadState.noRecords.isError
+      && ReadState.partial.isError && ReadState.directoryUnreadable.isError
+      && ReadState.indexUnavailable.isError, "read state messages and error classification")
+  try check(
+    quotaAgeText(-1) == "不到 1 分钟前更新" && quotaAgeText(0) == "不到 1 分钟前更新"
+      && quotaAgeText(59) == "不到 1 分钟前更新" && quotaAgeText(60) == "1 分钟前更新"
+      && quotaAgeText(15 * 60) == "15 分钟前更新" && quotaAgeText(24 * 60) == "24 分钟前更新"
+      && quotaAgeText(3599) == "59 分钟前更新" && quotaAgeText(3600) == "1 小时前更新"
+      && quotaAgeText(3660) == "1 小时 1 分钟前更新" && quotaAgeText(86400) == "1 天前更新"
+      && quotaAgeText(90000) == "1 天 1 小时前更新"
+      && quotaHistoricalTitle(updated: 24 * 60) == "历史估算 · 24 分钟前更新",
+    "Chinese historical label and relative update time")
   var q = qs[2]
   q.slot = "secondary"
   q.used = 100

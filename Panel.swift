@@ -38,8 +38,14 @@ struct Panel: View {
   var timeline: Bool { store.timeline }
   var r: Report { store.report ?? Report() }
   var q: Forecast? { r.forecasts.first }
+  // Store.checked advances on every successful poll (including no-change
+  // checks), so relative age stays current without adding any UI timer.
+  var quotaClock: Double { max(r.now, store.checked) }
+  var heroMode: QuotaHeroMode {
+    quotaHeroMode(store.readState, r.forecasts, hasReport: store.report != nil)
+  }
   var p: Palette {
-    Palette(light: light, low: q.map { !$0.expired && !$0.stale && $0.left < 15 } ?? false)
+    Palette(light: light, low: heroMode == .live && (q.map { $0.left < 15 } ?? false))
   }
   var rate: Decimal? { Decimal(string: fx, locale: Locale(identifier: "en_US_POSIX")) }
   var currency: String { rate == nil ? "$" : "¥" }
@@ -48,13 +54,56 @@ struct Panel: View {
     return money(s.usd * (rate ?? 1)) + (s.priced < s.tokens ? "*" : "")
   }
   func toggle(_ id: String) { store.detail = store.detail == id ? "" : id }
-  var message: String {
-    guard let f = q else { return store.report == nil ? store.message : "暂无额度快照" }
-    if f.expired { return "已过重置点" }
-    if f.stale { return "快照已过期" }
-    if f.left == 0 { return "额度已用尽" }
-    guard let d = f.seconds else { return "样本不足" }
-    return d >= f.q.reset - r.now ? "按当前速度可用至重置" : ""
+  var quotaTitle: String {
+    switch heroMode {
+    case .loading, .noSnapshot, .expired: return "预计还可活跃使用"
+    case .readError: return "额度读取异常"
+    case .staleInsufficient: return "上次记录 · 暂无有效试算"
+    case .historical: return q.map { quotaHistoricalTitle(updated: quotaClock - $0.q.t) } ?? "历史估算"
+    case .live: return p.low ? "低额度 · 预计还可活跃使用" : "预计还可活跃使用"
+    }
+  }
+  var quotaMessage: String {
+    switch heroMode {
+    case .loading, .readError: return store.readState.text
+    case .noSnapshot: return store.report == nil ? store.readState.text : "暂无额度快照"
+    case .staleInsufficient: return q.map { $0.left <= 0 ? "额度已用尽" : "样本不足" } ?? "样本不足"
+    case .expired: return "已过重置点"
+    case .historical: return ""
+    case .live:
+      guard let f = q else { return "暂无额度快照" }
+      if f.left <= 0 { return "额度已用尽" }
+      guard let d = f.seconds else { return "样本不足" }
+      return d >= f.q.reset - r.now ? "按当前速度可用至重置" : ""
+    }
+  }
+  var quotaShowsDuration: Bool {
+    guard let f = q, f.seconds != nil else { return false }
+    return heroMode == .historical || heroMode == .live && quotaMessage.isEmpty
+  }
+  var quotaSubline: String {
+    switch heroMode {
+    case .readError: return "等待重新读取"
+    case .expired: return "等待新额度记录"
+    case .historical, .staleInsufficient, .live:
+      guard let f = q else { return "仅使用本机记录" }
+      return countdown(f.q.reset - r.now) + "后重置"
+    case .loading, .noSnapshot: return "仅使用本机记录"
+    }
+  }
+  var quotaRemainingLabel: String {
+    guard let f = q else { return "额度剩余" }
+    return (heroMode == .live ? "" : "上次记录 · ") + f.cycle + "额度剩余"
+  }
+  var quotaRateText: String {
+    switch heroMode {
+    case .live:
+      return q?.rate.map { String(format: "试算 · 每活跃小时 %.1f 个百分点", $0) } ?? "等待有效样本"
+    case .historical:
+      return q?.rate.map { String(format: "当时试算 · 每活跃小时 %.1f 个百分点", $0) } ?? ""
+    case .readError: return "读取异常 · 暂不试算"
+    case .loading, .noSnapshot, .staleInsufficient, .expired: return "等待有效样本"
+    }
   }
   func roundIcon(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
     Button(action: action) {
@@ -72,12 +121,14 @@ struct Panel: View {
         roundIcon(light ? "moon" : "sun.max", "切换晨光或暮色") { light.toggle() }
         roundIcon("ellipsis", "估算说明") { toggle("quota") }
       }
-      Text(p.low ? "低额度 · 预计还可活跃使用" : "预计还可活跃使用").foregroundStyle(p.accent).fontWeight(.medium)
+      Text(quotaTitle)
+        .foregroundStyle(heroMode == .live ? p.accent : heroMode == .readError ? p.colors[3] : p.sub)
+        .fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.85)
         .padding(.top, 18)
       Button {
         toggle("quota")
       } label: {
-        if message.isEmpty, let d = q?.seconds {
+        if quotaShowsDuration, let d = q?.seconds {
           let m = Int((d / 60).rounded())
           HStack(alignment: .firstTextBaseline, spacing: 4) {
             Text("\(m/60)")
@@ -85,29 +136,28 @@ struct Panel: View {
             Text("\(m%60)")
             Text("分").font(.system(size: 19))
           }.font(.system(size: 49, weight: .medium))
+            .opacity(heroMode == .historical ? 0.5 : 1)
         } else {
-          Text(message).font(.system(size: 25, weight: .semibold)).lineLimit(1).minimumScaleFactor(
+          Text(quotaMessage).font(.system(size: 25, weight: .semibold)).lineLimit(1).minimumScaleFactor(
             0.65
           ).frame(maxWidth: 310, alignment: .leading)
         }
       }.frame(height: 59)
-      Text(q.map { $0.expired ? "等待新额度记录" : countdown($0.q.reset - r.now) + "后重置" } ?? "仅使用本机记录")
-        .foregroundStyle(p.sub)
+      Text(quotaSubline).foregroundStyle(p.sub)
       Spacer()
       HStack {
-        Text(q.map { ($0.stale || $0.expired ? "上次记录 · " : "") + $0.cycle + "额度剩余" } ?? "额度剩余")
+        Text(quotaRemainingLabel).opacity(q == nil || heroMode == .live ? 1 : 0.7)
         Text(q.map { percent($0.left) } ?? "—").font(.system(size: 15, weight: .bold))
-          .foregroundStyle(p.accent)
+          .foregroundStyle(p.accent).opacity(heroMode == .live ? 1 : 0.55)
         Spacer()
-        Text(q?.rate.map { String(format: "试算 · 每活跃小时 %.1f 个百分点", $0) } ?? "等待有效样本").font(
-          .system(size: 11)
-        ).foregroundStyle(p.sub)
+        Text(quotaRateText).font(.system(size: 11)).foregroundStyle(p.sub)
+          .opacity(heroMode == .live ? 1 : 0.7)
       }
       HStack(spacing: 3) {
         ForEach(0..<50, id: \.self) { j in
           Rectangle().fill(Double(j) * 2 < (q?.left ?? 0) ? p.accent : p.line)
         }
-      }.frame(height: 6).padding(.top, 9).opacity(q?.stale == true || q?.expired == true ? 0.45 : 1)
+      }.frame(height: 6).padding(.top, 9).opacity(heroMode == .live ? 1 : 0.45)
     }.padding(.horizontal, 21).padding(.top, 17).frame(width: 454, height: 248).background(
       Mountain(p: p))
   }
@@ -203,14 +253,42 @@ struct Panel: View {
   func breakdown(_ a: Stats) -> String {
     "\(a.tokens) Token · 输入 \(a.input)（含缓存 \(a.cache)）· 输出 \(a.output)\n拆分待核 \(a.unknown) · 活跃 \(hm(a.time)) · API 等价 \(a.priced>0 ? currency:"")\(amount(a))"
   }
+  func quotaDetailLine(_ f: Forecast) -> String {
+    let head =
+      "\(f.cycle)额度 · 剩余 \(percent(f.left)) · \(formatTime(f.q.t, "M/d HH:mm")) 记录 · \(formatTime(f.q.reset, "M/d HH:mm")) 重置"
+    let samples = "\(f.count) 个样本，活跃 \(hm(f.active))"
+    let age = quotaAgeText(max(0, quotaClock - f.q.t))
+    let state: String
+    if f.expired {
+      state = "已过重置点，等待新周期记录，不沿用旧试算"
+    } else if f.stale {
+      if f.left <= 0 {
+        state = "上次记录 · \(age) · 额度已用尽"
+      } else if let rate = f.rate, f.seconds != nil {
+        state =
+          "历史估算 · \(age) · 当时每活跃小时 \(String(format: "%.1f", rate)) 个百分点（仅作同周期参考，不代表当前速度）"
+      } else {
+        state = "上次记录 · \(age) · 样本不足，暂无有效试算"
+      }
+    } else if f.left <= 0 {
+      state = "额度已用尽"
+    } else if let rate = f.rate, f.seconds != nil {
+      state = "试算 · 每活跃小时 \(String(format: "%.1f", rate)) 个百分点"
+    } else {
+      state = "样本不足，等待有效样本"
+    }
+    return head + "\n" + samples + " · " + state
+  }
+  var quotaDetails: String {
+    let rules =
+      "仅列已知周期。试算至少需 3 个时间点、30 分钟活跃和 2 个百分点消耗；超过 15 分钟仅保留同周期上次有效试算并标为历史估算，重置后不沿用。"
+    if r.forecasts.isEmpty { return "暂无额度记录。" + rules }
+    return r.forecasts.map(quotaDetailLine).joined(separator: "\n") + "\n" + rules
+  }
   var details: String {
     let a = r.all
     switch store.detail {
-    case "quota":
-      if r.forecasts.isEmpty { return "暂无额度记录。试算至少需 3 个时间点、30 分钟活跃和 2 个百分点消耗；超过 15 分钟不预测。" }
-      return r.forecasts.map {
-        "\($0.cycle)额度 · 剩余 \(percent($0.left)) · \(formatTime($0.q.t,"M/d HH:mm")) 记录 · \(formatTime($0.q.reset,"M/d HH:mm")) 重置\n\($0.count) 个样本，活跃 \(hm($0.active))"
-      }.joined(separator: "\n") + "\n仅列已知周期。试算至少需 3 个时间点、30 分钟活跃和 2 个百分点消耗；超过 15 分钟不预测。"
+    case "quota": return quotaDetails
     case "tokens": return breakdown(a)
     case "time":
       return

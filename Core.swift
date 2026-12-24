@@ -48,10 +48,53 @@ func money(_ n: Decimal) -> String {
   NSDecimalRound(&r, &v, 2, .plain)
   return String(format: "%.2f", NSDecimalNumber(decimal: r).doubleValue)
 }
+// Read status is independent from quota sample age: a directory or file read
+// failure must never be presented as a merely stale quota snapshot.
+enum ReadState: Equatable {
+  case loading, ready, noRecords, partial, directoryUnreadable, indexUnavailable
+  var text: String {
+    switch self {
+    case .loading: return "正在读取本地记录"
+    case .ready: return ""
+    case .noRecords: return "还没有找到 Codex 记录"
+    case .partial: return "部分记录无法读取"
+    case .directoryUnreadable: return "无法读取记录目录"
+    case .indexUnavailable: return "本地索引不可用"
+    }
+  }
+  var isError: Bool {
+    self == .partial || self == .directoryUnreadable || self == .indexUnavailable
+  }
+}
+enum QuotaHeroMode: Equatable {
+  case loading, readError, noSnapshot, staleInsufficient, historical, expired, live
+}
+func quotaHeroMode(_ read: ReadState, _ forecasts: [Forecast], hasReport: Bool) -> QuotaHeroMode {
+  if read == .loading { return .loading }
+  if read.isError { return .readError }
+  guard hasReport, let f = forecasts.first else { return .noSnapshot }
+  if f.expired { return .expired }
+  if f.stale { return f.seconds != nil && f.left > 0 ? .historical : .staleInsufficient }
+  return .live
+}
+// Relative age wording for a retained quota estimate. Never negative.
+func quotaAgeText(_ seconds: Double) -> String {
+  let minutes = Int(min(max(0, seconds), 1e12).rounded(.down) / 60)
+  if minutes < 1 { return "不到 1 分钟前更新" }
+  if minutes < 60 { return "\(minutes) 分钟前更新" }
+  let hours = minutes / 60, rest = minutes % 60
+  if hours < 24 { return rest == 0 ? "\(hours) 小时前更新" : "\(hours) 小时 \(rest) 分钟前更新" }
+  let days = hours / 24, tail = hours % 24
+  return tail == 0 ? "\(days) 天前更新" : "\(days) 天 \(tail) 小时前更新"
+}
+func quotaHistoricalTitle(updated seconds: Double) -> String {
+  "历史估算 · " + quotaAgeText(seconds)
+}
 struct Forecast: Equatable {
   var q: Sample, rate: Double?, seconds: Double?, stale: Bool, expired: Bool, count: Int,
     active: Double
   var left: Double { 100 - q.used }
+  var historical: Bool { stale && !expired && seconds != nil && left > 0 }
   var cycle: String {
     q.minutes == 10080 ? "周" : q.minutes % 60 == 0 ? "\(q.minutes/60) 小时" : "\(q.minutes) 分钟"
   }
@@ -72,7 +115,9 @@ func predict(_ samples: [Sample], _ spans: [Span], _ now: Double) -> [Forecast] 
     // Active spans are already unioned. Walk backwards with the sample windows.
     var cursor = windows.count
     for x in set.dropLast().reversed() {
-      guard x.reset == q.reset, x.minutes == q.minutes, x.t >= now - 86400, x.used <= last.used
+      // Keep the sample window anchored to the latest sample, not to the
+      // current clock, so a same-cycle estimate does not decay while stale.
+      guard x.reset == q.reset, x.minutes == q.minutes, x.t >= q.t - 86400, x.used <= last.used
       else { break }
       if last.t == x.t {
         if last.used != x.used { break }
@@ -94,8 +139,10 @@ func predict(_ samples: [Sample], _ spans: [Span], _ now: Double) -> [Forecast] 
     }
     let stale = now - q.t > 900
     let expired = now >= q.reset
-    let r: Double? =
-      !stale && !expired && count >= 3 && active >= 1800 && used >= 2 ? used * 3600 / active : nil
+    // A valid same-cycle estimate survives into the stale display state. It is
+    // never carried across the reset point, and insufficient samples stay nil.
+    let sufficient = count >= 3 && active >= 1800 && used >= 2
+    let r: Double? = !expired && sufficient ? used * 3600 / active : nil
     result.append(
       Forecast(
         q: q, rate: r, seconds: r.map { (100 - q.used) * 3600 / $0 }, stale: stale,

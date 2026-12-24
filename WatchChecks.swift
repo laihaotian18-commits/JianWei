@@ -1,7 +1,71 @@
 #if WATCHCHECK
   import Foundation
   @main struct WatchChecks {
+    static func waitState(_ store: Store, _ expected: ReadState) throws {
+      let limit = ProcessInfo.processInfo.systemUptime + 8
+      while store.readState != expected && ProcessInfo.processInfo.systemUptime < limit {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+      guard store.readState == expected else {
+        print("state timeout", store.readState, store.message)
+        throw Failure.check
+      }
+    }
+    // Synthetic store-level checks: no records, unreadable directory and a
+    // partial file error must stay distinct and recover on the next good read.
+    static func readErrorChecks() throws {
+      let base = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent(
+        "read-errors-" + UUID().uuidString)
+      defer { try? fm.removeItem(at: base) }
+      let empty = base.appendingPathComponent("empty")
+      for d in ["sessions", "archived_sessions"] {
+        try fm.createDirectory(at: empty.appendingPathComponent(d), withIntermediateDirectories: true)
+      }
+      let none = Store(source: empty, cache: try Index())
+      none.refresh(force: true)
+      try waitState(none, .noRecords)
+      guard none.report == nil, none.message == "还没有找到 Codex 记录" else { throw Failure.check }
+      let broken = base.appendingPathComponent("broken")
+      try fm.createDirectory(at: broken, withIntermediateDirectories: true)
+      try Data("not a directory".utf8).write(to: broken.appendingPathComponent("sessions"))
+      let badDirectory = Store(source: broken, cache: try Index())
+      badDirectory.refresh(force: true)
+      try waitState(badDirectory, .directoryUnreadable)
+      guard badDirectory.report == nil, badDirectory.message == "无法读取记录目录" else {
+        throw Failure.check
+      }
+      try fm.removeItem(at: broken.appendingPathComponent("sessions"))
+      try fm.createDirectory(
+        at: broken.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+      try fm.createDirectory(
+        at: broken.appendingPathComponent("archived_sessions"), withIntermediateDirectories: true)
+      try Data("{\"type\":\"session_meta\",\"payload\":{\"id\":\"ok\"}}\n".utf8).write(
+        to: broken.appendingPathComponent("sessions/ok.jsonl"))
+      badDirectory.refresh(force: true)
+      try waitState(badDirectory, .ready)
+      guard badDirectory.report != nil, badDirectory.message.isEmpty else { throw Failure.check }
+      let partial = base.appendingPathComponent("partial")
+      let sessions = partial.appendingPathComponent("sessions")
+      try fm.createDirectory(at: sessions, withIntermediateDirectories: true)
+      try fm.createDirectory(
+        at: partial.appendingPathComponent("archived_sessions"), withIntermediateDirectories: true)
+      try Data("{\"type\":\"session_meta\",\"payload\":{\"id\":\"ok\"}}\n".utf8).write(
+        to: sessions.appendingPathComponent("ok.jsonl"))
+      let badFile = sessions.appendingPathComponent("bad.jsonl")
+      try fm.createSymbolicLink(
+        at: badFile, withDestinationURL: sessions.appendingPathComponent("missing.jsonl"))
+      let store = Store(source: partial, cache: try Index())
+      store.refresh(force: true)
+      try waitState(store, .partial)
+      guard store.report != nil, store.message == "部分记录无法读取" else { throw Failure.check }
+      try fm.removeItem(at: badFile)
+      store.refresh(force: true)
+      try waitState(store, .ready)
+      guard store.report != nil, store.message.isEmpty else { throw Failure.check }
+      print("PASS read states no-records directory-error directory-recover partial-recover")
+    }
     static func main() throws {
+      try readErrorChecks()
       let root = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent(
         UUID().uuidString)
       for d in ["sessions", "archived_sessions"] {

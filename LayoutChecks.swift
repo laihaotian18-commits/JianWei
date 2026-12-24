@@ -5,7 +5,8 @@
     var openUsage: (() -> Void)?
     var checked = priceStart + 36068
     @Published var detail = ""
-    var timeline = false, draft = "", message = ""
+    var timeline = false, draft = "", readState: ReadState = .ready
+    var message: String { readState.text }
     var report: Report?, visibleNames = [String: String]()
     func refresh() { fatalError("fixture must not refresh") }
   }
@@ -52,6 +53,49 @@
           expired: false, count: 12, active: 3600)
       }
       store.report = report
+      // Quota state matrix: historical stale forecast, read error precedence,
+      // reset (no carry) and stale without enough evidence for an estimate.
+      var staleReport = report
+      for i in staleReport.forecasts.indices {
+        staleReport.forecasts[i].q.t = store.checked - 24 * 60
+        staleReport.forecasts[i].stale = true
+      }
+      var thinReport = staleReport
+      for i in thinReport.forecasts.indices {
+        thinReport.forecasts[i].seconds = nil
+        thinReport.forecasts[i].rate = nil
+      }
+      var expiredReport = staleReport
+      for i in expiredReport.forecasts.indices {
+        expiredReport.forecasts[i].expired = true
+        expiredReport.forecasts[i].seconds = nil
+        expiredReport.forecasts[i].rate = nil
+      }
+      let modePanel = Panel(
+        store: store, light: .constant(false), fx: .constant(""), fxDate: .constant(0))
+      precondition(modePanel.heroMode == .live && modePanel.quotaShowsDuration && modePanel.quotaMessage.isEmpty)
+      store.report = staleReport
+      precondition(
+        modePanel.heroMode == .historical && modePanel.quotaTitle == "历史估算 · 24 分钟前更新"
+          && modePanel.quotaMessage.isEmpty && modePanel.quotaShowsDuration
+          && modePanel.quotaRemainingLabel == "上次记录 · 5 小时额度剩余"
+          && modePanel.quotaRateText == "当时试算 · 每活跃小时 1.0 个百分点")
+      store.readState = .partial
+      precondition(
+        modePanel.heroMode == .readError && modePanel.quotaTitle == "额度读取异常"
+          && modePanel.quotaMessage == "部分记录无法读取" && !modePanel.quotaShowsDuration
+          && modePanel.quotaRateText == "读取异常 · 暂不试算")
+      store.readState = .ready
+      store.report = thinReport
+      precondition(
+        modePanel.heroMode == .staleInsufficient && modePanel.quotaTitle == "上次记录 · 暂无有效试算"
+          && modePanel.quotaMessage == "样本不足" && !modePanel.quotaShowsDuration)
+      store.report = expiredReport
+      precondition(
+        modePanel.heroMode == .expired && modePanel.quotaMessage == "已过重置点"
+          && !modePanel.quotaShowsDuration && modePanel.quotaSubline == "等待新额度记录")
+      store.report = report
+      precondition(modePanel.heroMode == .live && modePanel.quotaMessage.isEmpty)
       var count = 0
       for light in [false, true] {
         for timeline in [false, true] {
@@ -77,6 +121,43 @@
       }
       let dir = Bundle.main.executableURL!.deletingLastPathComponent()
       _ = NSApplication.shared
+      for light in [false, true] {
+        let cases: [(String, Report, ReadState, String)] = [
+          ("stale", staleReport, .ready, ""), ("stale-quota", staleReport, .ready, "quota"),
+          ("partial", staleReport, .partial, ""), ("expired", expiredReport, .ready, ""),
+          ("thin", thinReport, .ready, ""),
+        ]
+        for (name, fixture, state, detail) in cases {
+          autoreleasepool {
+            store.timeline = false
+            store.report = fixture
+            store.readState = state
+            store.detail = detail
+            let rect = NSRect(x: 0, y: 0, width: 454, height: 708)
+            let win = NSWindow(
+              contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+            let panel = Panel(
+              store: store, light: .constant(light), fx: .constant(""), fxDate: .constant(0))
+            let host = NSHostingView(rootView: panel.frame(width: 454, height: 708))
+            win.contentView = host
+            host.frame = rect
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            host.layoutSubtreeIfNeeded()
+            precondition(host.fittingSize == NSSize(width: 454, height: 708))
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let file = (light ? "light" : "dark") + "-quota-" + name + ".png"
+            try! bitmap.representation(using: .png, properties: [:])!.write(
+              to: dir.appendingPathComponent(file))
+            print(file, bitmap.pixelsWide, bitmap.pixelsHigh)
+            win.contentView = nil
+          }
+        }
+      }
+      store.readState = .ready
+      store.report = report
+      store.detail = ""
       for light in [false, true] {
         for timeline in [false, true] {
           store.timeline = timeline

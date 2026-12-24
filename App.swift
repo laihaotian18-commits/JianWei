@@ -42,7 +42,8 @@ func measureClosed() {
 }
 final class Store: ObservableObject {
   @Published var report: Report?
-  @Published var message = "正在读取本地记录"
+  @Published var readState: ReadState = .loading
+  var message: String { readState.text }
   var resize: (() -> Void)?
   var openUsage: (() -> Void)?
   func breakdown(_ choice: Selection, completion: @escaping (Consumption) -> Void) {
@@ -158,26 +159,27 @@ final class Store: ObservableObject {
             let window = sleepLedger.snapshot(now)
           #endif
           let snapshot = files.isEmpty ? nil : compute(files, now, sleep: window)
-          let note = files.isEmpty ? "还没有找到 Codex 记录" : index.errors > 0 ? "部分记录无法读取" : ""
+          let state: ReadState =
+            files.isEmpty ? .noRecords : index.errors > 0 ? .partial : .ready
           DispatchQueue.main.async {
             if wrote { self.lastWrite = ProcessInfo.processInfo.systemUptime }
-            self.end(snapshot, note)
+            self.end(snapshot, state)
           }
         } catch {
-          let text = (error as? Failure) == Failure.read ? "无法读取记录目录" : "本地索引不可用"
-          DispatchQueue.main.async { self.end(nil, text) }
+          let state: ReadState = (error as? Failure) == Failure.read ? .directoryUnreadable : .indexUnavailable
+          DispatchQueue.main.async { self.end(nil, state) }
         }
       }
     }
   }
-  func end(_ snapshot: Report?, _ text: String) {
-    message = text
+  func end(_ snapshot: Report?, _ state: ReadState) {
+    readState = state
     if detail.hasPrefix("row:"), snapshot?.rows.contains(String(detail.dropFirst(4))) != true {
       detail = ""
     }
     report = snapshot
     changed?()
-    finish(success: text.isEmpty)
+    finish(success: state == .ready)
   }
   func finish(success: Bool = true) {
     if success { checked = Date().timeIntervalSince1970 }
