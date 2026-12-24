@@ -138,8 +138,22 @@ struct Page: Codable, Equatable {
   let first: Int, fork: String, cutoff: Int?, source: String, end: Int?, bytes: Int?
   var ends = [Int]()
 }
+// A later page merged into one logical session starts its own cumulative baseline.
+struct PageBreak: Codable, Equatable {
+  let index: Int, first: Int, fork: String, cutoff: Int?, source: String, end: Int?, bytes: Int?
+  init(index: Int, page: Page) {
+    self.index = index
+    first = page.first
+    fork = page.fork
+    cutoff = page.cutoff
+    source = page.source
+    end = page.end
+    bytes = page.bytes
+  }
+}
 struct Log: Codable, Equatable {
   var page: Page?, pageInvalid = false
+  var pageBreaks: [PageBreak]? = nil
   var rawPageOffsets: Bool? = true
   var rollout: String? = nil
   var identitySchema: Int? = 1

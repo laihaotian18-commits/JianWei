@@ -213,9 +213,10 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       else { return nil }
       break
     }
-    let chain = rev.reversed()
+    let chain = Array(rev.reversed())
     guard used.count == parts.count else { return nil }
-    var events = [Event](), lastFirst = -1, start = 0, endExclusive = 0, ends = [Int]()
+    var tagged = [(event: Event, part: Int)](), lastFirst = -1, start = 0, endExclusive = 0
+    var ends = [Int]()
     var seenEvents = Set<Event>()
     for (i, part) in chain.enumerated() {
       guard let p = part.page, p.first > lastFirst, p.first >= 0, p.ends.count > 0 else {
@@ -233,7 +234,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       // handled as zero deltas rather than silently refunded here.
       for e in part.events {
         guard e.ordinal != nil else { return nil }
-        if seenEvents.insert(e).inserted { events.append(e) }
+        if seenEvents.insert(e).inserted { tagged.append((e, i)) }
       }
       lastFirst = p.first
       let (nextEnd, endOverflow) = p.first.addingReportingOverflow(p.ends.count)
@@ -244,13 +245,27 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       endExclusive >= start, ends.count == endExclusive - start,
       let lastEnd = ends.last, lastEnd == new.offset
     else { return nil }
-    events.sort {
-      if $0.t != $1.t { return $0.t < $1.t }
-      return ($0.ordinal ?? Int.max) < ($1.ordinal ?? Int.max)
+    tagged.sort {
+      if $0.event.t != $1.event.t { return $0.event.t < $1.event.t }
+      let a = $0.event.ordinal ?? Int.max, b = $1.event.ordinal ?? Int.max
+      if a != b { return a < b }
+      return $0.part < $1.part
     }
+    var firstIndex = [Int: Int]()
+    for (i, item) in tagged.enumerated() where firstIndex[item.part] == nil {
+      firstIndex[item.part] = i
+    }
+    var breaks = [PageBreak]()
+    for partIndex in 1..<chain.count {
+      if let at = firstIndex[partIndex], let pg = chain[partIndex].page {
+        breaks.append(PageBreak(index: at, page: pg))
+      }
+    }
+    breaks.sort { $0.index < $1.index }
     var merged = old
     merged.id = id
-    merged.events = events
+    merged.events = tagged.map(\.event)
+    merged.pageBreaks = breaks.isEmpty ? nil : breaks
     merged.rollout = new.rollout
     merged.archive = parts.allSatisfy { $0.archive }
     merged.proofStamp = nil
@@ -352,6 +367,28 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     guard node.origin, node.page?.first == 0, let x = latest else { return false }
     return x.t < start && x.total == base && base.valid
   }
+  // A later page's first request may restart from a verified history_base
+  // baseline instead of inheriting the previous page's rewound tail total.
+  func boundaryVerified(_ l: Log, _ b: PageBreak, _ start: Double, _ baseline: Usage) -> Bool {
+    guard baseline.valid, let m = l.page, let end = b.end, let bytes = b.bytes,
+      b.first >= 0, end == b.first, bytes > 0, end >= m.first
+    else { return false }
+    let rel = end - m.first
+    guard rel >= 1, rel <= m.ends.count, m.ends[rel - 1] == bytes else { return false }
+    if prefix(l, start, baseline) { return true }
+    let srcID = canonical(b.source)
+    guard !b.source.isEmpty, srcID != l.id, let src = evidenceLog(b.source, l.id), src.origin,
+      src.foreignMeta == 0, !src.pageInvalid, src.bad == 0, let hp = src.page,
+      end >= hp.first, end - hp.first <= hp.ends.count,
+      hp.ends[end - hp.first - 1] == bytes
+    else { return false }
+    var latest: (Int, Usage)?
+    for x in src.events where x.t < start {
+      guard let total = x.total, let ordinal = x.ordinal, ordinal < end else { continue }
+      if latest == nil || ordinal >= latest!.0 { latest = (ordinal, total) }
+    }
+    return latest?.1 == baseline
+  }
   func proven(_ l: Log, _ e: Event, _ u: Usage, _ v: Usage, _ task: [Event]) -> Bool {
     guard !l.origin, l.foreignMeta == 1, let rawSource = l.foreignID, rawSource != l.id,
       let prior = evidenceLog(rawSource, l.id), prior.origin, !e.turn.isEmpty,
@@ -452,7 +489,10 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     var local = Set<Finger>()
     local.reserveCapacity(l.events.count)
     var row = r.groups[root] ?? Stats()
+    let breakAt = Dictionary(uniqueKeysWithValues: (l.pageBreaks ?? []).map { ($0.index, $0) })
+    var pendingBreak: PageBreak?
     for (index, e) in l.events.enumerated() where e.t <= now {
+      if let b = breakAt[index] { pendingBreak = b }
       let fp = e.total.map { Finger(t: e.t, turn: e.turn, u: $0) }
       let history =
         (!e.turn.isEmpty && inherited.contains(e.turn) && !l.fork.isEmpty)
@@ -474,18 +514,41 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
           r.duplicate += 1
           continue
         }
-        let old = base
+        let prior = base
         base = u
+        var old = prior
         var d = u
         var recovered = false, retainedReason: String?
-        if let b = old {
+        var boundaryConfirmed = false
+        if let boundary = pendingBreak {
+          pendingBreak = nil
+          if let b = old, let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n {
+            let start = u.diff(v)
+            if start != b {
+              if boundaryVerified(l, boundary, e.t, start) {
+                d = v
+                boundaryConfirmed = true
+              } else {
+                // Never subtract a previous page's rewound tail from a new baseline.
+                old = nil
+              }
+            }
+          }
+        }
+        if !boundaryConfirmed, let b = old {
           d = u.diff(b)
           if d.n == 0 {
             r.zero += 1
             continue
           }
         }
-        if old == nil || d.n < 0 {
+        if boundaryConfirmed {
+          r.confirmed += 1
+          if e.t >= day {
+            r.confirmedToday += 1
+            r.confirmedTokensToday += d.n
+          }
+        } else if old == nil || d.n < 0 {
           if u.n == 0 { continue }
           if old == nil, !l.origin, l.foreignMeta == 1, let owner = l.foreignID,
             !owner.isEmpty, owner != l.id, let meta = l.foreignTime, meta <= e.t,
