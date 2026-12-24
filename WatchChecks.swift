@@ -1,5 +1,6 @@
 #if WATCHCHECK
   import Foundation
+  import Combine
   @main struct WatchChecks {
     static func waitState(_ store: Store, _ expected: ReadState) throws {
       let limit = ProcessInfo.processInfo.systemUptime + 8
@@ -226,10 +227,16 @@
           precondition(cache.inventories == 1)
           let last = at
           let checked = store.checked
+          let reportBefore = store.report, nowBefore = store.report?.now ?? 0
+          var quietSignals = 0
+          let quietToken = store.objectWillChange.sink { _ in quietSignals += 1 }
+          defer { quietToken.cancel() }
           watch.visible = true
           RunLoop.main.run(until: Date().addingTimeInterval(2.4))
-          precondition(store.checked > checked && at == last && store.scanned == bytes)
-          print("idle check PASS")
+          precondition(
+            store.checked > checked && at == last && store.scanned == bytes
+              && store.report == reportBefore && store.report?.now == nowBefore && quietSignals > 0)
+          print("idle check PASS checked_advanced report_unchanged")
           fflush(stdout)
         }
       }

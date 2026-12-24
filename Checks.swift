@@ -571,6 +571,66 @@ func tests() throws {
   try check(
     !crossed.stale && !crossed.expired && crossed.rate == nil && crossed.seconds == nil
       && !crossed.historical && crossed.left == 99, "new cycle does not carry old estimate")
+  // Preserve the sample-time estimate after the 24-hour activity window
+  // slides past it within the same cycle: spans and sleep are collected from
+  // a fixed eight-day reach, while events after the last sample are clipped.
+  let forecastBase = now
+  let forecastReset = forecastBase + 6 * 86400
+  let forecastSamples = [0, 1800, 3600].map { offset -> Sample in
+    Sample(
+      t: forecastBase - 3600 + Double(offset), pool: "p", slot: "primary",
+      minutes: 10080, reset: forecastReset, used: 10 + Double(offset) / 180)
+  }
+  func forecastEvent(_ offset: Double, _ kind: String, _ samples: [Sample] = []) -> Event {
+    Event(t: forecastBase + offset, kind: kind, turn: "q", samples: samples)
+  }
+  func forecastLog(_ tail: [Event] = []) -> Log {
+    Log(
+      id: "forecast-reach",
+      events: [
+        forecastEvent(-3600, "task_started"), forecastEvent(-3600, "token_count", [forecastSamples[0]]),
+        forecastEvent(-1800, "token_count", [forecastSamples[1]]),
+        forecastEvent(0, "token_count", [forecastSamples[2]]),
+        forecastEvent(0, "task_complete"),
+      ] + tail, origin: true)
+  }
+  let forecastSleep = SleepWindow(spans: [Span(forecastBase - 3000, forecastBase - 2400)])
+  let measured = compute([forecastLog()], forecastBase, sleep: forecastSleep).forecasts[0]
+  try check(
+    !measured.stale && !measured.expired && measured.count == 3 && measured.active == 3000
+      && measured.rate == 24 && measured.seconds == 10500, "forecast at sample time")
+  for later in [forecastBase + 901, forecastBase + 26 * 3600, forecastBase + 5 * 86400] {
+    let staleMeasured = compute([forecastLog()], later, sleep: forecastSleep).forecasts[0]
+    try check(
+      staleMeasured.stale && !staleMeasured.expired && staleMeasured.historical
+        && staleMeasured.count == measured.count && staleMeasured.active == measured.active
+        && staleMeasured.rate == measured.rate && staleMeasured.seconds == measured.seconds,
+      "forecast preserves sample-time active estimate after sliding 24h window")
+  }
+  let afterSample = forecastLog([
+    forecastEvent(3600, "task_started"), forecastEvent(7200, "task_complete"),
+  ])
+  let staleTail = compute([afterSample], forecastBase + 26 * 3600, sleep: forecastSleep).forecasts[0]
+  try check(
+    staleTail.active == measured.active && staleTail.rate == measured.rate
+      && staleTail.seconds == measured.seconds,
+    "events after the sample do not rewrite the retained estimate")
+  let expiredLater = compute([forecastLog()], forecastReset, sleep: forecastSleep).forecasts[0]
+  try check(
+    expiredLater.expired && expiredLater.rate == nil && expiredLater.seconds == nil
+      && !expiredLater.historical, "estimate still drops at its own reset")
+  // The sleep ledger keeps older spans available for a stale forecast while
+  // the freshness flag remains anchored to the display window.
+  var forecastLedger = SleepLedger(), forecastHistory = SleepReader()
+  forecastHistory.earliest = forecastBase - 30 * 86400
+  forecastHistory.spans = forecastSleep.spans
+  _ = forecastLedger.snapshot(forecastBase) { forecastHistory }
+  let lateSleep = forecastLedger.snapshot(forecastBase + 26 * 3600) { forecastHistory }
+  try check(
+    lateSleep.spans == forecastSleep.spans && !lateSleep.estimated
+      && compute([forecastLog()], forecastBase + 26 * 3600, sleep: lateSleep).forecasts[0]
+        == compute([forecastLog()], forecastBase + 26 * 3600, sleep: forecastSleep).forecasts[0],
+    "sleep ledger retains sample-window history for stale forecasts")
   // Stale without enough samples stays without a forecast (no invented value).
   let thin = predict(Array(qs.dropFirst()), sp, now + 901)[0]
   try check(

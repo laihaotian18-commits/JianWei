@@ -74,7 +74,7 @@ struct Panel: View {
       guard let f = q else { return "暂无额度快照" }
       if f.left <= 0 { return "额度已用尽" }
       guard let d = f.seconds else { return "样本不足" }
-      return d >= f.q.reset - r.now ? "按当前速度可用至重置" : ""
+      return d >= f.q.reset - quotaClock ? "按当前速度可用至重置" : ""
     }
   }
   var quotaShowsDuration: Bool {
@@ -87,7 +87,7 @@ struct Panel: View {
     case .expired: return "等待新额度记录"
     case .historical, .staleInsufficient, .live:
       guard let f = q else { return "仅使用本机记录" }
-      return countdown(f.q.reset - r.now) + "后重置"
+      return countdown(f.q.reset - quotaClock) + "后重置"
     case .loading, .noSnapshot: return "仅使用本机记录"
     }
   }

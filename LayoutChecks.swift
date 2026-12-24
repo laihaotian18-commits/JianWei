@@ -80,6 +80,13 @@
           && modePanel.quotaMessage.isEmpty && modePanel.quotaShowsDuration
           && modePanel.quotaRemainingLabel == "上次记录 · 5 小时额度剩余"
           && modePanel.quotaRateText == "当时试算 · 每活跃小时 1.0 个百分点")
+      // Quiet poll clock advances relative age without touching report.now.
+      let quietClock = store.checked, fixedReportNow = staleReport.now
+      store.checked += 60
+      precondition(
+        modePanel.quotaTitle == "历史估算 · 25 分钟前更新"
+          && store.report?.now == fixedReportNow && staleReport.now == fixedReportNow)
+      store.checked = quietClock
       store.readState = .partial
       precondition(
         modePanel.heroMode == .readError && modePanel.quotaTitle == "额度读取异常"

@@ -212,6 +212,11 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   r.day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
   let day = r.day
   let lower = min(detail?.start ?? day, now - 86400)
+  // A quota cycle is at most seven days, so any non-expired latest sample and
+  // its 24-hour window sit within eight days. Forecast activity is collected
+  // over this fixed reach instead of the display window, which slides with
+  // `now`; otherwise a stale estimate would lose early sample intervals.
+  let forecastReach = now - 8 * 86400
   let grouped = Dictionary(grouping: files, by: { $0.id })
   var logs = [String: Log]()
   var archived = Set<String>()
@@ -551,6 +556,8 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   }
   var samples = [Sample]()
   var intervals = [Span]()
+  var forecastSpans = [Span]()
+  var forecastTails = [Double]()
   var ids = Set<String>()
   var prints = [String: Set<Finger>]()
   var turns = [String: Set<String>]()
@@ -783,24 +790,39 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     turns[id] = owned.union(inherited)
     for task in tasks.values {
       let sorted = task.sorted { $0.t < $1.t }
-      guard let last = sorted.last, last.t >= lower else { continue }
-      let spanStart = row.spans.count
-      defer { detail?.recordTime(id, sorted.map { l.events[$0.index] }, row.spans.dropFirst(spanStart)) }
+      guard let last = sorted.last else { continue }
+      let shown = last.t >= lower
+      let predicted = last.t >= forecastReach
+      guard shown || predicted else { continue }
       let finish = sorted.last(where: { ["task_complete", "turn_aborted"].contains($0.kind) })
+      var spans = [Span]()
+      var estimated = false, running = false
       if let start = sorted.first(where: { $0.kind == "task_started" }), let end = finish,
         end.t >= start.t
       {
-        row.spans.append(Span(start.t, end.t))
+        spans.append(Span(start.t, end.t))
       } else {
-        row.estimated = true
+        estimated = true
         for (a, b) in zip(sorted, sorted.dropFirst()) where b.t - a.t <= 300 {
-          row.spans.append(Span(a.t, b.t))
+          spans.append(Span(a.t, b.t))
         }
         if finish == nil && now - last.t <= 90 {
-          row.running = true
-          row.spans.append(Span(last.t, now))
+          running = true
+          spans.append(Span(last.t, now))
+        } else if finish == nil && predicted && last.t <= now {
+          forecastTails.append(last.t)
         }
       }
+      if shown {
+        let spanStart = row.spans.count
+        row.spans.append(contentsOf: spans)
+        detail?.recordTime(id, sorted.map { l.events[$0.index] }, row.spans.dropFirst(spanStart))
+        if estimated {
+          row.estimated = true
+          if running { row.running = true }
+        }
+      }
+      if predicted { forecastSpans.append(contentsOf: spans) }
     }
     if row.latest > 0 { r.groups[root] = row }
   }
@@ -818,7 +840,16 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
   let raw = union(intervals, day, now)
   r.all.spans = awake(raw, asleep)
   r.sleepRemoved = duration(raw) - r.all.time
-  r.forecasts = predict(samples, awake(union(intervals, lower, now), asleep), now)
+  // Estimated running turns are closed at the latest sample time when the
+  // forecast is evaluated later, preserving what was active when that sample
+  // was recorded instead of decaying with the current clock.
+  let forecastAnchor = samples.lazy.map { $0.t }.filter { $0 <= now }.max() ?? now
+  for tail in forecastTails where tail <= forecastAnchor && forecastAnchor - tail <= 90 {
+    forecastSpans.append(Span(tail, forecastAnchor))
+  }
+  let forecastSleep = union(sleep.spans, forecastReach, now)
+  r.forecasts = predict(
+    samples, awake(union(forecastSpans, forecastReach, now), forecastSleep), now)
   r.rows = Array(
     r.groups.keys.filter { !archived.contains($0) }.sorted {
       let a = r.groups[$0]!.latest

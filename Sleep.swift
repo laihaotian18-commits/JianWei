@@ -102,8 +102,11 @@ struct SleepLedger {
       } else { history?.invalid = true }
     }
     let lower = min(now - 86400, Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970)
-    live.removeAll { $0.b <= lower }
-    return SleepWindow(spans: union((history?.spans ?? []) + live, lower, now),
+    // Retain a fixed seven-day-plus-window reach for stale forecast activity
+    // while keeping the freshness estimate anchored to the display window.
+    let reach = min(lower, now - 8 * 86400)
+    live.removeAll { $0.b <= reach }
+    return SleepWindow(spans: union((history?.spans ?? []) + live, reach, now),
       estimated: history?.invalid != false || (history?.earliest ?? .infinity) > lower || !live.isEmpty)
   }
 }
