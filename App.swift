@@ -431,7 +431,7 @@ final class Watch {
           return
         }
         alert.messageText = "开启智能节流？"
-        alert.informativeText = "在用户级 hooks.json 添加规则，作用于所有项目。仅对单独的 git status 返回 allow 并改用 git status -sb，可能省略合并提示。请在 Codex 中审核信任后新开会话。关闭或正常退出时移除规则。"
+        alert.informativeText = "在用户级 hooks.json 添加规则，作用于所有项目。仅在普通仓库根目录对单独的 git status 返回 allow 并改用 git status -sb，会省略操作建议。请在 Codex 中审核信任后新开会话。关闭或正常退出时移除规则。"
         alert.addButton(withTitle:"取消")
         alert.addButton(withTitle:"添加规则")
         guard alert.runModal() == .alertSecondButtonReturn else { return }

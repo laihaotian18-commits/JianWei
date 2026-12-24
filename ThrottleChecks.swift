@@ -12,9 +12,23 @@ import Foundation
     precondition(!FileManager.default.fileExists(atPath:t.file.path))
     let original = Data(#"{"hooks": {"Stop":[],"PreToolUse":[{"matcher":"Other","hooks":[]}]}}"#.utf8)
     try original.write(to:t.file)
+    precondition(chmod(t.file.path, 0o644) == 0)
     try t.enable(executable:exe)
     do { try Throttle(dir).disable(); fatalError() } catch Throttle.Failure.conflict {}
     try t.disable()
+    var st = stat()
+    precondition(stat(t.file.path, &st) == 0 && st.st_mode & 0o777 == 0o644)
+    let git = dir.appendingPathComponent(".git")
+    precondition(!Throttle.ordinaryCheckout(dir.path))
+    try FileManager.default.createDirectory(at:git,withIntermediateDirectories:false)
+    try Data().write(to:git.appendingPathComponent("HEAD"))
+    precondition(Throttle.ordinaryCheckout(dir.path))
+    for marker in ["MERGE_HEAD","rebase-merge","sequencer","BISECT_LOG","CHERRY_PICK_HEAD"] {
+      let url = git.appendingPathComponent(marker)
+      try Data().write(to:url)
+      precondition(!Throttle.ordinaryCheckout(dir.path))
+      try FileManager.default.removeItem(at:url)
+    }
     let restored = try Data(contentsOf:t.file)
     precondition(restored == original && !t.pending)
     do {

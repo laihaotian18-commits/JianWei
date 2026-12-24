@@ -45,6 +45,11 @@ final class Throttle {
       let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       defer { try? FileManager.default.removeItem(at: tmp) }
       try h.write(contentsOf: data)
+      if prior != nil {
+        var st = stat()
+        guard lstat(file.path, &st) == 0, st.st_mode & 0o022 == 0,
+              fchmod(fd, st.st_mode & 0o777) == 0 else { throw Failure.conflict }
+      }
       try h.synchronize()
       try h.close()
       guard try read() == prior, rename(tmp.path, file.path) == 0 else { throw Failure.conflict }
@@ -62,6 +67,7 @@ final class Throttle {
     hooks["PreToolUse"] = list
     root["hooks"] = hooks
     let after = try JSONSerialization.data(withJSONObject: root, options:[.prettyPrinted,.sortedKeys])
+    guard after.count < 1048576 else { throw Failure.conflict }
     let record = try JSONEncoder().encode(Journal(before:before,after:after,command:command))
     let fd = open(journal.path,O_RDWR | O_CREAT | O_EXCL,0o600)
     guard fd >= 0 else { throw Failure.conflict }
@@ -96,6 +102,21 @@ final class Throttle {
     }
     try FileManager.default.removeItem(at:journal)
   }
+  // Codex may run the hook from the session directory instead of the tool workdir.
+  static func ordinaryCheckout(_ cwd: String) -> Bool {
+    guard cwd.hasPrefix("/"), ProcessInfo.processInfo.environment["GIT_DIR"] == nil,
+          ProcessInfo.processInfo.environment["GIT_WORK_TREE"] == nil else { return false }
+    let git = URL(fileURLWithPath: cwd).appendingPathComponent(".git")
+    var st = stat()
+    guard lstat(git.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR,
+          let entries = try? FileManager.default.contentsOfDirectory(atPath: git.path),
+          entries.contains("HEAD") else { return false }
+    let special: Set<String> = [
+      "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_LOG",
+      "sequencer", "rebase-merge", "rebase-apply", "index.lock", "MERGE_MSG"
+    ]
+    return special.isDisjoint(with: entries)
+  }
   static func handle(_ path: String) {
     let fd = open(path,O_RDONLY | O_NOFOLLOW)
     guard fd >= 0 else { return }
@@ -104,7 +125,8 @@ final class Throttle {
           let payload = try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as? Object,
           payload["hook_event_name"] as? String == "PreToolUse",
           payload["tool_name"] as? String == "Bash",
-          let input = payload["tool_input"] as? Object, input["command"] as? String == "git status"
+          let input = payload["tool_input"] as? Object, input["command"] as? String == "git status",
+          let cwd = payload["cwd"] as? String, ordinaryCheckout(cwd)
     else { return }
     print(#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"git status -sb"}}}"#)
   }

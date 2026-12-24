@@ -75,6 +75,6 @@ zsh build.sh watch --latency
 
 默认关闭。右键菜单栏图标选择开启，确认后会向用户级 hooks.json 添加 Bash PreToolUse 规则，影响使用此配置的所有项目。请先在 Codex 中审核规则并按需信任，再新开会话验证。菜单仅反映本地配置状态。
 
-参考 [RTK 的 Codex 接入](https://github.com/rtk-ai/rtk/tree/v1.4.0/hooks/codex)，当前无需安装 RTK。只对完全匹配的 git status 返回 allow 并替换为 git status -sb。短格式可能缺少合并、变基等提示，排障时请关闭。复合命令、测试、日志和差异不改写。
+参考 [RTK 的 Codex 接入](https://github.com/rtk-ai/rtk/tree/v1.4.0/hooks/codex)，当前无需安装 RTK。仅在普通 Git 仓库根目录对完全匹配的 git status 返回 allow 并替换为 git status -sb。检测到合并、变基、二分查找等状态时保留完整输出。短格式仍会省略操作建议，排障时请关闭。复合命令、测试、日志和差异不改写。
 
 关闭或正常退出移除规则。强制退出会释放运行锁，下次正常启动尝试清理。卸载前请关闭并确认已恢复。若恢复出错，请保留同目录 .jianwei-hook-backup，检查 hooks.json 中带 --jianwei-hook 的见微项，不要用旧配置覆盖新改动。备份包含原配置，请勿上传。不会清除 Codex 自行保存的信任记录。
