@@ -216,6 +216,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     let chain = rev.reversed()
     guard used.count == parts.count else { return nil }
     var events = [Event](), lastFirst = -1, start = 0, endExclusive = 0, ends = [Int]()
+    var seenEvents = Set<Event>()
     for (i, part) in chain.enumerated() {
       guard let p = part.page, p.first > lastFirst, p.first >= 0, p.ends.count > 0 else {
         return nil
@@ -227,10 +228,12 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       if offset < ends.count { ends.removeSubrange(offset...) }
       guard p.ends.count <= Int.max - ends.count else { return nil }
       ends.append(contentsOf: p.ends)
-      let nextFirst = i + 1 < rev.count ? rev[rev.count - 2 - i].page!.first : Int.max
+      // history_base rewinds visible context, not metered calls. Keep every
+      // distinct page event; exact duplicates are dropped, numeric repeats are
+      // handled as zero deltas rather than silently refunded here.
       for e in part.events {
-        guard let o = e.ordinal else { return nil }
-        if o >= p.first && o < nextFirst { events.append(e) }
+        guard e.ordinal != nil else { return nil }
+        if seenEvents.insert(e).inserted { events.append(e) }
       }
       lastFirst = p.first
       let (nextEnd, endOverflow) = p.first.addingReportingOverflow(p.ends.count)
@@ -241,7 +244,10 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       endExclusive >= start, ends.count == endExclusive - start,
       let lastEnd = ends.last, lastEnd == new.offset
     else { return nil }
-    events.sort { ($0.ordinal ?? 0) < ($1.ordinal ?? 0) }
+    events.sort {
+      if $0.t != $1.t { return $0.t < $1.t }
+      return ($0.ordinal ?? Int.max) < ($1.ordinal ?? Int.max)
+    }
     var merged = old
     merged.id = id
     merged.events = events
@@ -493,7 +499,7 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
               || (!e.turn.isEmpty && logs[l.fork] != nil && !inherited.contains(e.turn)))
           {
             d = u
-          } else if old == nil, l.origin, l.foreignMeta == 0, let pg = l.page, !pg.source.isEmpty,
+          } else if l.origin, l.foreignMeta == 0, let pg = l.page, !pg.source.isEmpty,
             pg.end == pg.first, let v = e.last, v.valid, v.n > 0, u.valid, u.n > v.n,
             prefix(l, e.t, u.diff(v))
           {

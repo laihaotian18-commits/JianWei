@@ -923,7 +923,7 @@ func tests() throws {
       guard proc.terminationStatus == 0 else { throw Failure.check }; return bytes
     }
     // Revert pages are named <thread>_<rollout>. A compressed root proves the first
-    // history_base; later pages chain by physical rollout id and supersede the tail.
+    // history_base; later pages chain by physical rollout id without refunding a repeated tail.
     func populate(_ dir: URL, boundary: Bool = true, proof: Bool = true, zstd: String) throws {
       let arch = dir.appendingPathComponent("archived_sessions")
       try fm.createDirectory(at: arch, withIntermediateDirectories: true)
@@ -939,7 +939,7 @@ func tests() throws {
         + record(4, 4, "event_msg", ["type": "task_started", "turn_id": "a"])
         + meter(5, 5, "a", 150, 50)
       let cut = head.count
-      try (head + meter(6, 6, "a", 260, 10)).write(
+      try (head + meter(6, 6, "a", 150, 50)).write(
         to: arch.appendingPathComponent("rollout-2026-12-16T17-23-43-\(P)_\(R1).jsonl"))
       try (try record(6, 7, "session_meta", ["id": P, "history_base": ["thread_id": R1,
           "end_ordinal_exclusive": 6, "end_byte_offset": cut]])
@@ -973,7 +973,7 @@ func tests() throws {
           && report.confirmedToday == 2 && report.confirmedTokensToday == 80
           && report.all.tokens == 100 && report.groups[P]?.tokens == 70
           && report.groups[C]?.tokens == 30 && report.foreignTokens == 0,
-        "revert chain supersedes discarded tail and confirms prefix once")
+        "revert chain ignores repeated tail snapshot and confirms prefix once")
       let warm = try Index(cache)
       try check(
         try compute(warm.scan(root), now) == report && warm.bytes == 0 && warm.decodes == 0,
@@ -994,9 +994,9 @@ func tests() throws {
       try populate(broken, boundary: false, zstd: zstd)
       let unproven = compute(try Index().scan(broken), now)
       try check(
-        unproven.confirmed == 0 && unproven.retained == 3 && unproven.skipped == 0
-          && unproven.gaps == 3 && unproven.all.tokens == 210
-          && unproven.issues.map(\.reason) == ["firstRetainLast", "rollbackRetainLast", "firstRetainLast"]
+        unproven.confirmed == 0 && unproven.retained == 2 && unproven.skipped == 0
+          && unproven.gaps == 2 && unproven.all.tokens == 100
+          && unproven.issues.map(\.reason) == ["firstRetainLast", "firstRetainLast"]
           && !unproven.issues.contains { $0.reason == "pendingForkParent" },
         "wrong history boundary is not merged or confirmed")
       let orphan = try scratch()
@@ -1004,8 +1004,9 @@ func tests() throws {
       try populate(orphan, proof: false, zstd: zstd)
       let missing = compute(try Index().scan(orphan), now)
       try check(
-        missing.confirmed == 0 && missing.retained == 3 && missing.skipped == 0
-          && missing.gaps == 3 && missing.all.tokens == 210
+        missing.confirmed == 0 && missing.retained == 2 && missing.skipped == 0
+          && missing.gaps == 2 && missing.all.tokens == 100
+          && missing.issues.map(\.reason) == ["firstRetainLast", "firstRetainLast"]
           && !missing.issues.contains { $0.reason == "pendingForkParent" },
         "missing compressed root keeps retained gaps and resolves parent")
     } else { print("SKIP revert-page fixtures: zstd unavailable") }
@@ -1077,6 +1078,48 @@ func tests() throws {
         && tail.confirmed == 0 && tail.skipped == 0
         && tail.issues.map(\.reason) == ["firstRetainLast"],
       "extreme ordinal range overflow rejects merge")
+  }
+  do {
+    // A history_base rewind replaces visible context, not consumed API calls.
+    // The earlier page's tail and a new attempt that restarts from the parent
+    // baseline are independent calls and both must remain billed.
+    let P = UUID().uuidString.lowercased()
+    func metered(_ sec: Double, _ turn: String, _ total: Int, _ last: Int, _ ord: Int) -> Event {
+      var e = token(sec, turn, total, last)
+      e.ordinal = ord
+      return e
+    }
+    var proof = Log(id: P, origin: true)
+    proof.proofStamp = "rootProof"
+    proof.page = Page(first: 0, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [10, 20, 36])
+    proof.events = [metered(2, "root", 100, 100, 2)]
+    var old = Log(id: P, origin: true)
+    old.rollout = "rolloutA"
+    old.offset = 60
+    old.page = Page(first: 3, fork: "", cutoff: nil, source: P, end: 3, bytes: 36,
+      ends: [12, 24, 36, 48, 60])
+    old.events = [
+      Event(t: day + 4, kind: "task_started", turn: "a", ordinal: 4),
+      metered(5, "a", 150, 50, 5), metered(6, "a", 160, 10, 6),
+      Event(t: day + 7, kind: "turn_aborted", turn: "a", ordinal: 7),
+    ]
+    var rewound = Log(id: P, origin: true)
+    rewound.rollout = "rolloutB"
+    rewound.offset = 52
+    rewound.page = Page(first: 4, fork: "", cutoff: nil, source: "rolloutA", end: 4,
+      bytes: 12, ends: [16, 28, 40, 52])
+    rewound.events = [
+      Event(t: day + 8, kind: "task_started", turn: "b", ordinal: 5),
+      metered(9, "b", 155, 55, 6), metered(10, "b", 165, 10, 7),
+    ]
+    let report = compute([proof, old, rewound], now)
+    try check(
+      report.all.tokens == 125 && report.groups[P]?.tokens == 125
+        && report.confirmed == 2 && report.confirmedToday == 2
+        && report.confirmedTokensToday == 105 && report.gaps == 0
+        && report.retained == 0 && report.skipped == 0 && report.duplicate == 0,
+      "rewound tail and restarted attempt remain independently billed")
   }
   print("PASS", count, "synthetic checks")
 }
