@@ -218,11 +218,11 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     var events = [Event](), lastFirst = -1, start = 0, endExclusive = 0
     var ends = [Int](), breaks = [PageBreak]()
     var seenEvents = Set<Event>()
-    for (i, part) in chain.enumerated() {
+    for (pageIndex, part) in chain.enumerated() {
       guard let p = part.page, p.first > lastFirst, p.first >= 0, p.ends.count > 0 else {
         return nil
       }
-      if i == 0 { start = p.first }
+      if pageIndex == 0 { start = p.first }
       guard p.first >= start else { return nil }
       let offset = p.first - start
       guard offset <= ends.count else { return nil }
@@ -232,7 +232,9 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
       // Keep verified page chain order (file/ordinal order within each page),
       // never a global timestamp splice: a later page restarts its baseline at
       // history_base independently of the rewound tail's timestamps.
-      let pageStart = events.count
+      // eventIndex is an offset into merged events; pageIndex is the position
+      // in the verified page chain. Never use one to index the other.
+      let eventIndex = events.count
       // history_base rewinds visible context, not metered calls. Keep every
       // distinct page event; exact duplicates are dropped, numeric repeats are
       // handled as zero deltas rather than silently refunded here.
@@ -240,10 +242,10 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         guard e.ordinal != nil else { return nil }
         if seenEvents.insert(e).inserted { events.append(e) }
       }
-      if i > 0, events.count > pageStart, let pg = part.page {
-        let rollout = chain[i].rollout ?? ""
+      if pageIndex > 0, events.count > eventIndex, let pg = part.page {
+        let rollout = chain[pageIndex].rollout ?? ""
         if !rollout.isEmpty {
-          breaks.append(PageBreak(index: pageStart, page: pg, rollout: rollout))
+          breaks.append(PageBreak(index: eventIndex, page: pg, rollout: rollout))
         }
       }
       lastFirst = p.first
@@ -325,19 +327,19 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     let rolls = x.pageRollouts ?? []
     var result = [(rollout: String, source: String, end: Int, events: ArraySlice<Event>)]()
     var start = 0
-    for i in 0...breaks.count {
-      let stop = i < breaks.count ? breaks[i].index : x.events.count
+    for segmentIndex in 0...breaks.count {
+      let stop = segmentIndex < breaks.count ? breaks[segmentIndex].index : x.events.count
       guard stop >= start, stop <= x.events.count else { return [] }
       let rollout: String
       let source: String
       let end: Int
-      if i == 0 {
+      if segmentIndex == 0 {
         rollout = rolls.indices.contains(0) ? rolls[0] : (x.rollout ?? "")
         source = x.page?.source ?? ""
         end = x.page?.end ?? 0
       } else {
-        let b = breaks[i - 1]
-        rollout = rolls.indices.contains(i) ? rolls[i] : b.rollout
+        let b = breaks[segmentIndex - 1]
+        rollout = rolls.indices.contains(segmentIndex) ? rolls[segmentIndex] : b.rollout
         source = b.source
         end = b.end ?? 0
       }
@@ -354,25 +356,53 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     }
     return best?.usage
   }
-  func visibleBaseline(_ x: Log, _ source: String, _ end: Int, _ depth: Int = 0) -> Usage? {
+  // Resolve a cut baseline from the verified pages preceding the rebuilt page.
+  // Same-thread cuts inspect that page prefix directly before any compressed
+  // root proof, and never borrow totals from pages after the cut.
+  func visibleBaseline(_ x: Log, _ source: String, _ end: Int, before pageLimit: Int,
+                       _ depth: Int = 0) -> Usage? {
     guard !source.isEmpty, end > 0, depth < 8 else { return nil }
-    if let seg = pageSegments(x).first(where: { $0.rollout == source }) {
-      if let u = meterTotal(seg.events, end) { return u }
-      return visibleBaseline(x, seg.source, seg.end, depth + 1)
-    }
+    let segments = pageSegments(x)
+    let limit = min(max(pageLimit, 0), segments.count)
     if source == x.id {
+      // Same-thread cut: check the verified pages before this page directly
+      // for the last ordinal < end cumulative before consulting any root proof.
+      var found: Usage?
+      for pageIndex in 0..<limit {
+        if let u = meterTotal(segments[pageIndex].events, end) { found = u }
+      }
+      if let u = found { return u }
+      // A head page's rollout can itself equal the thread id. If no prior page
+      // supplied a snapshot, follow that page's own history_base chain.
+      if let pageIndex = (0..<limit).last(where: { segments[$0].rollout == source }) {
+        let seg = segments[pageIndex]
+        if !seg.source.isEmpty, seg.source != source, seg.end > 0 {
+          return visibleBaseline(x, seg.source, min(end, seg.end), before: pageIndex, depth + 1)
+        }
+        return nil
+      }
       guard let p = proofs[source] else { return nil }
       if let u = meterTotal(p.events[...], end) { return u }
       if let pg = p.page, !pg.source.isEmpty, pg.source != source {
-        return visibleBaseline(x, pg.source, min(end, pg.end ?? end), depth + 1)
+        return visibleBaseline(x, pg.source, min(end, pg.end ?? end), before: limit, depth + 1)
+      }
+      return nil
+    }
+    // A physical rollout source identifies a visible prior page exactly.
+    for pageIndex in 0..<limit where segments[pageIndex].rollout == source {
+      let seg = segments[pageIndex]
+      if let u = meterTotal(seg.events, end) { return u }
+      if !seg.source.isEmpty, seg.source != source, seg.end > 0 {
+        return visibleBaseline(x, seg.source, min(end, seg.end), before: pageIndex, depth + 1)
       }
       return nil
     }
     guard let evidence = evidenceLog(source, x.id) else { return nil }
-    if evidence.id == x.id && evidence.pageBreaks == nil && evidence.rollout == x.rollout {
+    if evidence.id == x.id {
+      // Same merged log but no prior matching page: stop instead of looping.
       return nil
     }
-    return visibleBaseline(evidence, source, end, depth + 1)
+    return visibleBaseline(evidence, source, end, before: segments.count, depth + 1)
   }
   // Physical rollout IDs and logical thread IDs diverge after a revert.
   func prefix(_ child: Log, _ start: Double, _ base: Usage) -> Bool {
@@ -384,8 +414,10 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
         let src = evidenceLog(p.source, node.id),
         let head = src.page, !src.pageInvalid, src.bad == 0,
         let end = p.end, end == p.first, end > head.first,
-        end - head.first <= head.ends.count, head.ends[end - head.first - 1] == p.bytes,
         src.origin ? src.foreignMeta == 0 : src.foreignMeta == 1 else { return false }
+      let (headSpan, headOverflow) = end.subtractingReportingOverflow(head.first)
+      guard !headOverflow, headSpan >= 1, headSpan <= head.ends.count,
+        head.ends[headSpan - 1] == p.bytes else { return false }
       let owner = src.origin ? src.id : src.foreignID
       if node.origin {
         guard p.fork.isEmpty ? (source == node.id && (p.cutoff == nil || p.cutoff == end))
@@ -400,8 +432,10 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
             unambiguous(link.source), let next = logs[link.source],
             next.origin, next.foreignMeta == 0, next.id == link.fork,
             !next.pageInvalid, next.bad == 0, let segment = next.page,
-            stop > segment.first, stop - segment.first <= segment.ends.count,
-            segment.ends[stop - segment.first - 1] == link.bytes,
+            stop > segment.first else { return false }
+          let (segmentSpan, segmentOverflow) = stop.subtractingReportingOverflow(segment.first)
+          guard !segmentOverflow, segmentSpan >= 1, segmentSpan <= segment.ends.count,
+            segment.ends[segmentSpan - 1] == link.bytes,
             next.id == src.id || segment.first >= end else { return false }
           logical = next.id
         }
@@ -517,9 +551,13 @@ func compute(_ files: [Log], _ now: Double, sleep: SleepWindow = SleepWindow(),
     var local = Set<Finger>()
     local.reserveCapacity(l.events.count)
     var row = r.groups[root] ?? Stats()
-    let breakAt = Dictionary(uniqueKeysWithValues: (l.pageBreaks ?? []).map { ($0.index, $0) })
-    let breakBaselines = Dictionary(uniqueKeysWithValues: (l.pageBreaks ?? []).compactMap { b -> (Int, Usage)? in
-      guard let cut = visibleBaseline(l, b.source, b.end ?? 0), cut.valid else { return nil }
+    let pageBreaks = l.pageBreaks ?? []
+    let breakAt = Dictionary(uniqueKeysWithValues: pageBreaks.map { ($0.index, $0) })
+    let breakBaselines = Dictionary(uniqueKeysWithValues: pageBreaks.enumerated().compactMap { offset, b -> (Int, Usage)? in
+      // offset + 1 is the page index in the verified chain; b.index is an event index.
+      guard let cut = visibleBaseline(
+        l, b.source, b.end ?? 0, before: offset + 1), cut.valid
+      else { return nil }
       return (b.index, cut)
     })
     var pendingBreak: PageBreak?

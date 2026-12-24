@@ -1255,6 +1255,69 @@ func tests() throws {
         && outOfOrder.gaps == 0 && outOfOrder.retained == 0 && outOfOrder.skipped == 0
         && outOfOrder.zero == 0,
       "page chain order owns baselines even when tail timestamps are later")
+    // Same-thread history_base resolves the closest preceding page snapshot
+    // directly instead of only a compressed root. Event offsets (2) exceed the
+    // page index (1) and page count (2), so page/event indices must stay apart.
+    let T = UUID().uuidString.lowercased()
+    var rootProof = Log(id: T, origin: true)
+    rootProof.proofStamp = "sameThreadRoot"
+    rootProof.page = Page(first: 0, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [8, 16])
+    rootProof.events = [metered(1, "root", 100, 100, 1)]
+    var firstPage = Log(id: T, origin: true)
+    firstPage.rollout = T
+    firstPage.offset = 30
+    firstPage.page = Page(first: 5, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [10, 20, 30])
+    firstPage.events = [
+      Event(t: day + 4, kind: "task_started", turn: "same", ordinal: 6),
+      metered(5, "same", 500, 500, 7),
+    ]
+    var secondPage = Log(id: T, origin: true)
+    secondPage.rollout = "sameRolloutTail"
+    secondPage.offset = 50
+    secondPage.page = Page(first: 8, fork: "", cutoff: nil, source: T, end: 8, bytes: 30,
+      ends: [40, 50])
+    secondPage.events = [
+      Event(t: day + 8, kind: "task_started", turn: "same", ordinal: 9),
+      metered(9, "same", 550, 50, 10),
+    ]
+    let sameThread = compute([rootProof, firstPage, secondPage], now)
+    try check(
+      sameThread.all.tokens == 550 && sameThread.groups[T]?.tokens == 550
+        && sameThread.confirmed == 1 && sameThread.confirmedTokensToday == 50
+        && sameThread.gaps == 0 && sameThread.retained == 0 && sameThread.skipped == 0,
+      "same-thread cut reads preceding page snapshot instead of compressed root")
+    // Same-thread source without a page whose rollout equals the thread id:
+    // the cut still uses the preceding page's ordinal < end snapshot, not the
+    // compressed root alone.
+    let Q = UUID().uuidString.lowercased()
+    var rootQ = Log(id: Q, origin: true)
+    rootQ.proofStamp = "rootQ"
+    rootQ.page = Page(first: 0, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [8, 16])
+    rootQ.events = [metered(1, "root", 100, 100, 1)]
+    var chained = Log(id: Q, origin: true)
+    chained.rollout = "chainTailQ"
+    chained.page = Page(first: 5, fork: "", cutoff: nil, source: "", end: nil, bytes: nil,
+      ends: [10, 20, 30, 40, 50])
+    chained.pageRollouts = ["chainHeadQ", "chainTailQ"]
+    chained.pageBreaks = [
+      PageBreak(index: 2, page: Page(first: 8, fork: "", cutoff: nil, source: Q, end: 8,
+        bytes: 30, ends: [35, 40, 45, 50]), rollout: "chainTailQ")
+    ]
+    chained.events = [
+      Event(t: day + 4, kind: "task_started", turn: "q", ordinal: 6),
+      metered(5, "q", 500, 500, 7),
+      Event(t: day + 8, kind: "task_started", turn: "q", ordinal: 9),
+      metered(9, "q", 550, 50, 10),
+    ]
+    let noRolloutMatch = compute([rootQ, chained], now)
+    try check(
+      noRolloutMatch.all.tokens == 550 && noRolloutMatch.groups[Q]?.tokens == 550
+        && noRolloutMatch.confirmed == 1 && noRolloutMatch.confirmedTokensToday == 50
+        && noRolloutMatch.gaps == 0 && noRolloutMatch.retained == 0 && noRolloutMatch.skipped == 0,
+      "same-thread cut without rollout match still reads prior page snapshot")
   }
   print("PASS", count, "synthetic checks")
 }
